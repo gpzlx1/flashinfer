@@ -220,8 +220,11 @@ static inline void set_params(
                               double(1 << 22) * double(scale_bmm2) >= 127.f;
   }
 
-  // Skip-softmax attention
-  params.skip_softmax_threshold_scale_factor = skip_softmax_threshold_scale_factor;
+  // Skip-softmax attention: exact l-fraction criterion.
+  //   l_new < tau * correction * l_i
+  // where l_new = sum(exp(S - m_new)).  tau is a dimensionless fraction
+  // (e.g. 1e-3 = skip tiles contributing < 0.1% of attention mass).
+  params.skip_softmax_threshold = skip_softmax_threshold_scale_factor;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

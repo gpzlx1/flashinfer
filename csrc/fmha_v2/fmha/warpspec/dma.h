@@ -251,29 +251,49 @@ struct DMA {
           auto const [kv_idx_start, kv_idx_end] = compute_kv_tile_idx(
               params, (q_step_idx + q_step_offset) * STEP_Q, q_step_end, kv_steps);
 
-          // Iterate over the kv tiles for this q step.
-          for (int kv_step_idx = kv_idx_start; kv_step_idx < kv_idx_end; kv_step_idx++) {
+          // Tail-first KV loading: load the most recent tiles first so that
+          // compute establishes a high global_max / global_sum early, improving
+          // skip-softmax skip ratio for the less important early tiles.
+          constexpr int TAIL_FIRST_BLOCKS =
+              (Kernel_traits::ENABLE_SKIP_SOFTMAX && CAUSAL_MASK && !USE_CUSTOM_MASK) ? 16 : 0;
+          int tail_first_blocks = min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start);
+          int tail_start = kv_idx_end - tail_first_blocks;
+          bool first_kv_tile = true;
+
+          // Phase 1: Load tail blocks first.
+          for (int i = 0; i < tail_first_blocks; i++) {
+            int kv_step_idx = tail_start + i;
             int bar_id = load_kv(bidh / params.h_q_per_kv, kv_step_idx * STEP_KV, desc_k, desc_v,
                                  shared, cbw_k, cbw_v, cbw_v_scratch);
 
-            // Opportunistically hide headinfo in the shadow of UTMALDGs of the QKV tensor
-            if (q_step_idx == 0 && kv_step_idx == kv_idx_start) {
-              // Send head info.
+            if (q_step_idx == 0 && first_kv_tile) {
+              first_kv_tile = false;
               typename Shared::Head_info info{
                   q_steps,
-                  // q, and kv have the same length.
                   q_tile_offset, USE_CUSTOM_MASK ? sum_mask_s : q_tile_offset, kv_steps,
-                  // q, and kv have the same length.
                   actual_seqlen, actual_seqlen, sum_s_q_ * params.h + bidh, bidh, bidb};
-              // NOTE(tizheng): The need for the sync after consumer bar wait is to avoid a deadlock
-              // hazard when DMA thread 0 is ahead of other DMA threads. For example: DMA thread 0
-              // have finished consumer bar wait phase 0 and producer bar arrive phase 0, and then
-              // MMA warps have finished producer bar wait phase 0 and consumer bar arrive phase 1.
-              // At this time other DMA threads start consumer bar wait phase 0. It will never
-              // become ready. DMA warps then fail to continue to the next loop.
-              //
-              // It is the same consideration for the sync after tmaReserve in load_q and load_kv
-              // implementation below.
+              headinfo_tracker0.template push_with_sync<SYNC_BARRIER, NUM_THREADS_IN_DMA_GROUP>(
+                  elect_one_, info);
+              headinfo_tracker1.template push_with_sync<SYNC_BARRIER, NUM_THREADS_IN_DMA_GROUP>(
+                  elect_one_, info);
+            }
+
+            if constexpr (DMA_GROUP_TRANSPOSE_V) {
+              transpose_v_tile(bar_id, shared, cbw_v, cbr_v_scratch);
+            }
+          }
+
+          // Phase 2: Load remaining (head) blocks.
+          for (int kv_step_idx = kv_idx_start; kv_step_idx < tail_start; kv_step_idx++) {
+            int bar_id = load_kv(bidh / params.h_q_per_kv, kv_step_idx * STEP_KV, desc_k, desc_v,
+                                 shared, cbw_k, cbw_v, cbw_v_scratch);
+
+            if (q_step_idx == 0 && first_kv_tile) {
+              first_kv_tile = false;
+              typename Shared::Head_info info{
+                  q_steps,
+                  q_tile_offset, USE_CUSTOM_MASK ? sum_mask_s : q_tile_offset, kv_steps,
+                  actual_seqlen, actual_seqlen, sum_s_q_ * params.h + bidh, bidh, bidb};
               headinfo_tracker0.template push_with_sync<SYNC_BARRIER, NUM_THREADS_IN_DMA_GROUP>(
                   elect_one_, info);
               headinfo_tracker1.template push_with_sync<SYNC_BARRIER, NUM_THREADS_IN_DMA_GROUP>(
@@ -410,11 +430,19 @@ struct DMA {
           auto const [kv_idx_start, kv_idx_end] = compute_kv_tile_idx(
               params, q_step_idx * STEP_Q + q_tile_offset, q_step_end, kv_steps);
 
-          // Iterate over the kv tiles for this q step.
-          for (int kv_step_idx = kv_idx_start; kv_step_idx < kv_idx_end; kv_step_idx++) {
-            // The barrier id.
+          // Tail-first KV loading: load the most recent tiles first so that
+          // compute establishes a high global_max / global_sum early, improving
+          // skip-softmax skip ratio for the less important early tiles.
+          constexpr int TAIL_FIRST_BLOCKS =
+              (Kernel_traits::ENABLE_SKIP_SOFTMAX && CAUSAL_MASK && !USE_CUSTOM_MASK) ? 16 : 0;
+          int tail_first_blocks = min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start);
+          int tail_start = kv_idx_end - tail_first_blocks;
+          bool first_kv_tile = true;
+
+          // Phase 1: Load tail blocks first.
+          for (int i = 0; i < tail_first_blocks; i++) {
+            int kv_step_idx = tail_start + i;
             int bar_id;
-            // Load paged kv input.
             if constexpr (PAGED_KV_INPUT) {
               bar_id = load_paged_kv(bidh_kv, kv_step_idx * STEP_KV, num_valid_kv_blocks,
                                      params.paged_kv_cache.mTokensPerBlockLog2,
@@ -426,9 +454,43 @@ struct DMA {
                                cbw_v_scratch);
             }
 
-            // Opportunistically hide headinfo in the shadow of UTMALDGs of the QKV tensor
-            if (q_step_idx == 0 && kv_step_idx == kv_idx_start) {
-              // Send head info.
+            if (q_step_idx == 0 && first_kv_tile) {
+              first_kv_tile = false;
+              typename Shared::Head_info info{q_steps,
+                                              local_q_tile_offset,
+                                              USE_CUSTOM_MASK ? sum_mask_s : q_tile_offset,
+                                              kv_steps,
+                                              actual_q_seqlen,
+                                              actual_kv_seqlen,
+                                              sum_s_q_ * params.h + bidh,
+                                              bidh,
+                                              bidb};
+              headinfo_tracker0.template push_with_sync<SYNC_BARRIER, NUM_THREADS_IN_DMA_GROUP>(
+                  elect_one_, info);
+              headinfo_tracker1.template push_with_sync<SYNC_BARRIER, NUM_THREADS_IN_DMA_GROUP>(
+                  elect_one_, info);
+            }
+            if constexpr (DMA_GROUP_TRANSPOSE_V) {
+              transpose_v_tile(bar_id, shared, cbw_v, cbr_v_scratch);
+            }
+          }
+
+          // Phase 2: Load remaining (head) blocks.
+          for (int kv_step_idx = kv_idx_start; kv_step_idx < tail_start; kv_step_idx++) {
+            int bar_id;
+            if constexpr (PAGED_KV_INPUT) {
+              bar_id = load_paged_kv(bidh_kv, kv_step_idx * STEP_KV, num_valid_kv_blocks,
+                                     params.paged_kv_cache.mTokensPerBlockLog2,
+                                     params.blocks_per_tma_load, params.blocks_per_tma_load_log2,
+                                     params.paged_kv_cache.mMaxBlocksPerSeq, paged_block_offsets,
+                                     desc_k, desc_v, shared, cbw_k, cbw_v, cbw_v_scratch);
+            } else {
+              bar_id = load_kv(bidh_kv, kv_step_idx * STEP_KV, desc_k, desc_v, shared, cbw_k, cbw_v,
+                               cbw_v_scratch);
+            }
+
+            if (q_step_idx == 0 && first_kv_tile) {
+              first_kv_tile = false;
               typename Shared::Head_info info{q_steps,
                                               local_q_tile_offset,
                                               USE_CUSTOM_MASK ? sum_mask_s : q_tile_offset,

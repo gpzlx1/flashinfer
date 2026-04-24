@@ -173,13 +173,13 @@ struct Compute {
   cbr_k.advance();                        \
   cbr_v.advance();
 
-#define COMPUTE_SINGLE_TILE(IS_FIRST_COL, APPLY_MASK)                                            \
+#define COMPUTE_SINGLE_TILE(IS_FIRST_COL, APPLY_MASK, IS_LAST)                                \
   compute_single_tile<IS_FIRST_COL, APPLY_MASK>(                                                 \
       params, ctile_p, softmax, ctile_o, p_max, p_sum, tidx, actual_kv_seqlen, alibi_head_scale, \
       USE_CUSTOM_MASK ? (head_info.mask_sum_s + q_step_idx * STEP_Q + local_q_tile_offset)       \
                       : (q_step_idx * STEP_Q + head_info.q_tile_offset),                         \
       kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor,                         \
-      &shared->skip_softmax_votes[kv_step_idx & 1][warpgroup_id], kv_step_idx == kv_idx_end - 1);
+      &shared->skip_softmax_votes[kv_step_idx & 1][warpgroup_id], IS_LAST);
 
   ////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -277,10 +277,13 @@ struct Compute {
       int const actual_kv_seqlen =
           SEPARATE_Q_KV_BUFFER ? head_info.actual_kv_seqlen : actual_q_seqlen;
 
-      // Update threshold of Skip-Softmax
+      // Update threshold of Skip-Softmax (dimensionless l-fraction).
       if constexpr (Kernel_traits::ENABLE_SKIP_SOFTMAX) {
-        softmax.skip_softmax_threshold =
-            params.skip_softmax_threshold_scale_factor / actual_kv_seqlen;
+        softmax.skip_softmax_threshold = params.skip_softmax_threshold;
+        if (params.skip_softmax_threshold_per_head != nullptr) {
+          softmax.skip_softmax_threshold =
+              params.skip_softmax_threshold_per_head[head_info.bidh];
+        }
       }
 
       // Calculate the alibi head_scaling_factor.
@@ -346,55 +349,51 @@ struct Compute {
         float p_max[Mma_tile_p::CORES_M];
         float p_sum[Mma_tile_p::CORES_M];
 
-        int kv_step_idx = kv_idx_start;
-        // First K tiles ready to use in smem.
+        // Tail-first scanning: process the last TAIL_FIRST_BLOCKS KV tiles first,
+        // then the remaining tiles. This establishes a higher global_max / global_sum
+        // early from the most important tokens near the causal boundary, making the
+        // skip-softmax criterion more aggressive for less important early tiles.
+        constexpr int TAIL_FIRST_BLOCKS =
+            (Kernel_traits::ENABLE_SKIP_SOFTMAX && SKIP_CAUSAL_MASK_TILES) ? 16 : 0;
+        int tail_first_blocks = min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start);
+        int tail_start = kv_idx_end - tail_first_blocks;
+        int total_kv_tiles = kv_idx_end - kv_idx_start;
+        int kv_step_idx;
+
+        // Helper: map linear index to actual KV tile index (tail first, then head).
+        auto kv_idx_of = [&](int li) -> int {
+          if (li < tail_first_blocks) return tail_start + li;
+          return kv_idx_start + (li - tail_first_blocks);
+        };
+
+        // --- First tile (IS_FIRST_COL = true) ---
+        kv_step_idx = kv_idx_of(0);
         K_TILE_WAIT();
-        // Need to apply mask if only kv tile exists.
-        if (kv_idx_start < kv_left_mask_end || kv_idx_start >= kv_right_mask_start) {
-          COMPUTE_SINGLE_TILE(true, true);
+        if (kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start) {
+          COMPUTE_SINGLE_TILE(true, true, total_kv_tiles == 1);
         } else {
-          COMPUTE_SINGLE_TILE(true, false);
+          COMPUTE_SINGLE_TILE(true, false, total_kv_tiles == 1);
         }
         KV_TILE_COMPLETE();
 
-        for (kv_step_idx += 1; kv_step_idx < kv_right_mask_start; ++kv_step_idx) {
-          // Current step's K tiles ready to use in smem.
+        // --- Remaining tiles (IS_FIRST_COL = false) ---
+        for (int li = 1; li < total_kv_tiles; li++) {
+          kv_step_idx = kv_idx_of(li);
+
           K_TILE_WAIT();
 
-          // Move kv tile to next buffer.
           if (D_GROUPS > 1) {
             ctile_p.increment_gmma_desc_group();
           } else {
             ctile_p.increment_gmma_desc_b_group();
           }
-
           ctile_o.increment_gmma_desc_group();
 
-          // Apply the start mask only when sliding window attention is enabled.
-          if (kv_step_idx < kv_left_mask_end) {
-            COMPUTE_SINGLE_TILE(false, true);
+          if (kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start) {
+            COMPUTE_SINGLE_TILE(false, true, li == total_kv_tiles - 1);
           } else {
-            COMPUTE_SINGLE_TILE(false, false);
+            COMPUTE_SINGLE_TILE(false, false, li == total_kv_tiles - 1);
           }
-
-          KV_TILE_COMPLETE();
-        }
-
-        // Always apply the mask in the end.
-        for (; kv_step_idx < kv_idx_end; ++kv_step_idx) {
-          // Current step's K tiles ready to use in smem.
-          K_TILE_WAIT();
-
-          // Move kv tile to next buffer.
-          if (D_GROUPS > 1) {
-            ctile_p.increment_gmma_desc_group();
-          } else {
-            ctile_p.increment_gmma_desc_b_group();
-          }
-
-          ctile_o.increment_gmma_desc_group();
-
-          COMPUTE_SINGLE_TILE(false, true);
 
           KV_TILE_COMPLETE();
         }
@@ -437,8 +436,8 @@ struct Compute {
       bool complete = false) {
     // Skip-softmax vote initialization
     if (tidx == 0) {
-      // Note that we need a named_barrier_wait in compute_single_tile to make sure init is before
-      // voting.
+      // Synchronization between init and first vote is provided by BMM1's warpgroup_wait<0>(),
+      // which acts as a full warpgroup barrier. No explicit barrier needed here.
       *skip_softmax_vote = 1;
     }
 // load the scales of K/V from global memory
@@ -472,9 +471,10 @@ struct Compute {
     // Ctile_p is only used once by each n step.
     ctile_p.clear();
 
-    // If skip_softmax is enabled, make sure there is no racing between the initialization and
-    // writing of skip_softmax_vote.
-    named_barrier_wait(Kernel_traits::SKIP_SOFTMAX_BARRIER_ID + threadIdx.x / 128, 128);
+    // The skip_softmax_vote init-to-read synchronization is provided by the BMM1
+    // warpgroup_wait<0>() below, which acts as a full warpgroup barrier.
+    // The named_barrier between init and BMM1 is therefore redundant — removing it
+    // saves ~10-20 cycles per tile.
 
     // BMM1 (Q x K').
     warpgroup_arrive();

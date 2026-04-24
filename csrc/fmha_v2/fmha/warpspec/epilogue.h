@@ -264,6 +264,12 @@ struct Softmax_base {
 
   // Calculate max/sum, and update flash-attention scales.
   // Returns false if skipped due to skip-softmax attention feature.
+  //
+  // Exact l-fraction criterion (matching Triton reference V4):
+  //   l_new < tau * correction * l_i
+  // where l_new = sum(exp(S - m_new)), correction = exp(m_i - m_new).
+  // Exp is computed upfront and reused for BMM2 when the tile is kept.
+  // Both sides are in sum-of-exp space → self-limiting, no collapse.
   template <bool IS_FIRST_COL>
   inline __device__ bool compute_and_update_scale(float (&global_max)[Mma_tile_p::CORES_M],
                                                   float (&global_sum)[Mma_tile_p::CORES_M],
@@ -272,7 +278,6 @@ struct Softmax_base {
 
     // whether this warpgroup skips the softmax
     constexpr bool may_skip = Kernel_traits::ENABLE_SKIP_SOFTMAX && !IS_FIRST_COL;
-    bool skip = may_skip;
 
 // Row-wise max of current tile.
 #pragma unroll
@@ -284,49 +289,28 @@ struct Softmax_base {
       }
       local_max_[mi] = fmaxf(__shfl_xor_sync(uint32_t(-1), local_max_[mi], 1), local_max_[mi]);
       local_max_[mi] = fmaxf(__shfl_xor_sync(uint32_t(-1), local_max_[mi], 2), local_max_[mi]);
+    }
 
-      if constexpr (may_skip) {
-        // AND(&) the CORES_M results, then `skip` means whether to skip
-        // the CORES_M(=2) rows
+    // Compute m_new and correction (cheap: 1 exp per row).
+    float m_new[Mma_tile_p::CORES_M];
+    if (!IS_FIRST_COL) {
+#pragma unroll
+      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+        m_new[mi] = fmaxf(local_max_[mi], global_max[mi]);
         if constexpr (!EXP2F_OPTIMIZATION) {
-          skip &= expf(local_max_[mi] - global_max[mi]) < skip_softmax_threshold;
+          correction_[mi] = expf(global_max[mi] - m_new[mi]);
         } else {
-          skip &= exp2f((local_max_[mi] - global_max[mi]) * scale) < skip_softmax_threshold;
+          correction_[mi] = exp2f((global_max[mi] - m_new[mi]) * scale);
         }
       }
-
-      if (!IS_FIRST_COL) {
-        local_max_[mi] = fmaxf(local_max_[mi], global_max[mi]);
-      }
-    }
-
-    if constexpr (Kernel_traits::ENABLE_SKIP_SOFTMAX) {
-#ifdef SKIP_SOFTMAX_STAT
-      total_blocks++;
-#endif
-      if constexpr (may_skip) {
-        // AND(&) the results together in a warp, then `skip` means whether to skip
-        // all the 16 rows managed by this warp.
-        // each 4 threads (e.g. T0~T3) have the same `skip`, only 0x11111111 is needed
-        // instead of 0xffffffff. But the perf is the same.
-        skip = __all_sync(0xffffffff, skip);
-        if (threadIdx.x % 32 == 0) {
-          // The leader of each warp votes.
-          atomicAnd(skip_softmax_vote, uint32_t(skip));
-        }
-        // WG0 uses 0x3 barrier, WG1 uses 0x4 barrier
-        named_barrier_wait(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128);
-        skip = *((uint32_t volatile*)skip_softmax_vote);
-        if (skip) {
-#ifdef SKIP_SOFTMAX_STAT
-          skipped_blocks++;
-#endif
-          return false;
-        }
+    } else {
+#pragma unroll
+      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+        m_new[mi] = local_max_[mi];
       }
     }
 
-// Softmax Exp.
+// Softmax Exp (in-place into elt_).
 #pragma unroll
     for (int ni = 0; ni < Mma_tile_p::CORES_N; ni++) {
 #pragma unroll
@@ -338,13 +322,12 @@ struct Softmax_base {
         //  expf generates 0 for all values instead of 1.
         if constexpr (!EXP2F_OPTIMIZATION) {
           float masked_max =
-              (!CHECK_IF_NEG_INF_EXISTS || local_max_[mi] != -FLT_MAX) ? local_max_[mi] : 0.f;
+              (!CHECK_IF_NEG_INF_EXISTS || m_new[mi] != -FLT_MAX) ? m_new[mi] : 0.f;
           p0 = expf(p0 - masked_max);
           p1 = expf(p1 - masked_max);
         } else {
-          // Use exp2f optimization for cases without alibi.
-          float masked_max = (!CHECK_IF_NEG_INF_EXISTS || local_max_[mi] != -FLT_MAX)
-                                 ? local_max_[mi] * scale
+          float masked_max = (!CHECK_IF_NEG_INF_EXISTS || m_new[mi] != -FLT_MAX)
+                                 ? m_new[mi] * scale
                                  : 0.f;
           p0 = custom_exp2f(p0, scale, masked_max);
           p1 = custom_exp2f(p1, scale, masked_max);
@@ -352,7 +335,7 @@ struct Softmax_base {
       }
     }
 
-// Row-wise sum of current tile.
+// Row-wise sum of exp values.
 #pragma unroll
     for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
       local_sum_[mi] = elt_[mi][0];
@@ -364,7 +347,35 @@ struct Softmax_base {
       local_sum_[mi] += __shfl_xor_sync(uint32_t(-1), local_sum_[mi], 2);
     }
 
-    // Initialize or update the global sum and max.
+    // Skip check: l_new < tau * correction * l_i  (per row, AND across rows).
+    bool skip = may_skip;
+    if constexpr (may_skip) {
+      float const delta_threshold = skip_softmax_threshold;
+#pragma unroll
+      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+        skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
+      }
+    }
+
+    if constexpr (may_skip) {
+#ifdef SKIP_SOFTMAX_STAT
+      total_blocks++;
+#endif
+      skip = __all_sync(0xffffffff, skip);
+      if (threadIdx.x % 32 == 0) {
+        atomicAnd(skip_softmax_vote, uint32_t(skip));
+      }
+      named_barrier_wait(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128);
+      skip = *((uint32_t volatile*)skip_softmax_vote);
+      if (skip) {
+#ifdef SKIP_SOFTMAX_STAT
+        skipped_blocks++;
+#endif
+        return false;
+      }
+    }
+
+    // Update global sum and max (reuse already-computed correction_ and local_sum_).
     if (IS_FIRST_COL) {
 #pragma unroll
       for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
@@ -374,21 +385,8 @@ struct Softmax_base {
     } else {
 #pragma unroll
       for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
-        float max_old = global_max[mi];
-        float max_new = local_max_[mi];
-        float sum_old = global_sum[mi];
-        float sum_new = local_sum_[mi];
-        // Remove the old max and replace by the new one.
-        if constexpr (!EXP2F_OPTIMIZATION) {
-          correction_[mi] = expf(max_old - max_new);
-        } else {
-          // Use exp2f optimization for cases without alibi.
-          correction_[mi] = exp2f((max_old - max_new) * scale);
-        }
-        global_sum[mi] = sum_old * correction_[mi] + sum_new;
-
-        // New max already takes into account old max.
-        global_max[mi] = max_new;
+        global_sum[mi] = global_sum[mi] * correction_[mi] + local_sum_[mi];
+        global_max[mi] = m_new[mi];
       }
     }
     return true;
@@ -460,7 +458,7 @@ struct Softmax_base {
   float correction_[Mma_tile_p::CORES_M];
   // The packed mask.
   uint4 packed_mask_;
-  // Skip softmax when exp(local_max - global_max) < skip_softmax_threshold.
+  // Fractional l-contribution threshold (dimensionless, e.g. 1e-3).
   float skip_softmax_threshold;
 #ifdef SKIP_SOFTMAX_STAT
   // Statistics of skip-softmax
@@ -737,6 +735,9 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
 
   // Calculate max/sum, and update flash-attention scales.
   // Returns false if skipped due to skip-softmax attention feature.
+  //
+  // Exact l-fraction criterion (matching Softmax_base).
+  // The softmax exp uses FP8 quantization scale (q_scale_s_) for dequant-aware computation.
   template <bool IS_FIRST_COL>
   inline __device__ bool compute_and_update_scale(float (&global_max)[Mma_tile_p::CORES_M],
                                                   float (&global_sum)[Mma_tile_p::CORES_M],
@@ -749,7 +750,6 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
 
     // whether this warpgroup skips the softmax
     constexpr bool may_skip = Kernel_traits::ENABLE_SKIP_SOFTMAX && !IS_FIRST_COL;
-    bool skip = may_skip;
 
 // Row-wise max of current tile.
 #pragma unroll
@@ -761,76 +761,44 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       }
       local_max_[mi] = fmaxf(__shfl_xor_sync(uint32_t(-1), local_max_[mi], 1), local_max_[mi]);
       local_max_[mi] = fmaxf(__shfl_xor_sync(uint32_t(-1), local_max_[mi], 2), local_max_[mi]);
-      // AND(&) the CORES_M results, then `skip` means whether to skip
-      // the CORES_M(=2) rows
-      if constexpr (may_skip) {
-        // AND(&) the CORES_M results, then `skip` means whether to skip
-        // the CORES_M(=2) rows
+    }
+
+    // Compute m_new and correction.
+    float m_new[Mma_tile_p::CORES_M];
+    if (!IS_FIRST_COL) {
+#pragma unroll
+      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+        m_new[mi] = fmaxf(local_max_[mi], global_max[mi]);
         if constexpr (!EXP2F_OPTIMIZATION) {
-          skip &= expf(local_max_[mi] - global_max[mi]) < this->skip_softmax_threshold;
+          correction_[mi] = expf(global_max[mi] - m_new[mi]);
         } else {
-          skip &= exp2f((local_max_[mi] - global_max[mi]) * scale) < this->skip_softmax_threshold;
+          correction_[mi] = exp2f((global_max[mi] - m_new[mi]) * scale);
         }
       }
-      if (!IS_FIRST_COL) {
-        local_max_[mi] = fmaxf(local_max_[mi], global_max[mi]);
-      }
-    }
-
-    if constexpr (Kernel_traits::ENABLE_SKIP_SOFTMAX) {
-#ifdef SKIP_SOFTMAX_STAT
-      this->total_blocks++;
-#endif
-
-      if constexpr (may_skip) {
-        // AND(&) the results together in a warp, then `skip` means whether to skip
-        // all the 16 rows managed by this warp.
-        // each 4 threads (e.g. T0~T3) have the same `skip`, only 0x11111111 is needed
-        // instead of 0xffffffff. But the perf is the same.
-        skip = __all_sync(0xffffffff, skip);
-        if (threadIdx.x % 32 == 0) {
-          // The leader of each warp votes.
-          atomicAnd(skip_softmax_vote, uint32_t(skip));
-        }
-        // WG0 uses 0x3 barrier, WG1 uses 0x4 barrier
-        named_barrier_wait(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128);
-        skip = *((uint32_t volatile*)skip_softmax_vote);
-        if (skip) {
-#ifdef SKIP_SOFTMAX_STAT
-          this->skipped_blocks++;
-#endif
-          return false;
-        }
+    } else {
+#pragma unroll
+      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+        m_new[mi] = local_max_[mi];
       }
     }
 
-// Softmax Exp.
+// Softmax Exp (in-place into elt_).
 #pragma unroll
     for (int ni = 0; ni < Mma_tile_p::CORES_N; ni++) {
 #pragma unroll
       for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
-        // The equation exp2(scale * x - max) * q_scale_s
-        // equals to:   exp2(scale * x - max) * exp2(log2(q_scale_s))
-        // equals to:   exp2(scale * x - (max - log2(q_scale_s)))
-        //                   ^^^^^   ^   ^^^^^^^^^^^^^^^^^^^^^^^
-        // So instead of per-accumulator muls, we can do per-row subs which saves FP cycles.
-        // As we scale the softmax output early, before doing the local_sum, we have to unscale
-        // the local_sum afterwards.
         float& p0 = elt_[mi][2 * ni + 0];
         float& p1 = elt_[mi][2 * ni + 1];
 
-        // When all elts of the tile are -FLT_MAX, we have to make sure
-        //  expf generates 0 for all values instead of 1.
         if constexpr (!EXP2F_OPTIMIZATION) {
-          float masked_max = (!CHECK_IF_NEG_INF_EXISTS || local_max_[mi] != -FLT_MAX)
-                                 ? local_max_[mi] - logf(q_scale_s_)
+          float masked_max = (!CHECK_IF_NEG_INF_EXISTS || m_new[mi] != -FLT_MAX)
+                                 ? m_new[mi] - logf(q_scale_s_)
                                  : 0.f;
           p0 = expf(p0 - masked_max);
           p1 = expf(p1 - masked_max);
         } else {
-          // Use exp2f optimization for cases without alibi.
-          float masked_max = (!CHECK_IF_NEG_INF_EXISTS || local_max_[mi] != -FLT_MAX)
-                                 ? local_max_[mi] * scale - log2f(q_scale_s_)
+          float masked_max = (!CHECK_IF_NEG_INF_EXISTS || m_new[mi] != -FLT_MAX)
+                                 ? m_new[mi] * scale - log2f(q_scale_s_)
                                  : 0.f;
           p0 = custom_exp2f(p0, scale, masked_max);
           p1 = custom_exp2f(p1, scale, masked_max);
@@ -838,7 +806,7 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       }
     }
 
-// Row-wise sum of current tile.
+// Row-wise sum of exp values.
 #pragma unroll
     for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
       local_sum_[mi] = elt_[mi][0];
@@ -850,7 +818,35 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       local_sum_[mi] += __shfl_xor_sync(uint32_t(-1), local_sum_[mi], 2);
     }
 
-    // Initialize or update the global sum and max.
+    // Skip check: l_new < tau * correction * l_i.
+    bool skip = may_skip;
+    if constexpr (may_skip) {
+      float const delta_threshold = this->skip_softmax_threshold;
+#pragma unroll
+      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+        skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
+      }
+    }
+
+    if constexpr (may_skip) {
+#ifdef SKIP_SOFTMAX_STAT
+      this->total_blocks++;
+#endif
+      skip = __all_sync(0xffffffff, skip);
+      if (threadIdx.x % 32 == 0) {
+        atomicAnd(skip_softmax_vote, uint32_t(skip));
+      }
+      named_barrier_wait(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128);
+      skip = *((uint32_t volatile*)skip_softmax_vote);
+      if (skip) {
+#ifdef SKIP_SOFTMAX_STAT
+        this->skipped_blocks++;
+#endif
+        return false;
+      }
+    }
+
+    // Update global sum and max.
     if (IS_FIRST_COL) {
 #pragma unroll
       for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
@@ -860,21 +856,8 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
     } else {
 #pragma unroll
       for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
-        float max_old = global_max[mi];
-        float max_new = local_max_[mi];
-        float sum_old = global_sum[mi];
-        float sum_new = local_sum_[mi];
-        // Remove the old max and replace by the new one.
-        if constexpr (!EXP2F_OPTIMIZATION) {
-          correction_[mi] = expf(max_old - max_new);
-        } else {
-          // Use exp2f optimization for cases without alibi.
-          correction_[mi] = exp2f((max_old - max_new) * scale);
-        }
-        global_sum[mi] = sum_old * correction_[mi] + sum_new;
-
-        // New max already takes into account old max.
-        global_max[mi] = max_new;
+        global_sum[mi] = global_sum[mi] * correction_[mi] + local_sum_[mi];
+        global_max[mi] = m_new[mi];
       }
     }
     return true;

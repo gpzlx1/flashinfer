@@ -282,9 +282,13 @@ struct Fused_multihead_attention_params_v2 : Fused_multihead_attention_params_ba
     } q, k, v;
   } sage;
 
-  // Skip softmax when exp(local_max - global_max) < skip_softmax_threshold_scale_factor / seqlen.
-  // A positive value means skip-softmax is enabled.
-  float skip_softmax_threshold_scale_factor = 0;
+  // Fractional l-contribution threshold for skip-softmax (dimensionless fraction).
+  // Tiles whose contribution to the running softmax denominator l is below this fraction
+  // are skipped. 0 means disabled. e.g., 1e-4 = skip tiles contributing < 0.01% of l.
+  float skip_softmax_threshold = 0;
+  // Per-head threshold overrides (nullptr = use skip_softmax_threshold for all heads).
+  // Array of shape [num_qo_heads], indexed by head_info.bidh.
+  float* skip_softmax_threshold_per_head = nullptr;
 
 #ifdef SKIP_SOFTMAX_STAT
   // Statistics of skip-softmax, pointers of device memory for output

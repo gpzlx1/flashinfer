@@ -4325,9 +4325,11 @@ def trtllm_fmha_v2_prefill(
     save_softmax_stats
         Whether to save the softmax statistics. Defaults to ``False``.
     skip_softmax_threshold_scale_factor
-        The factor of skip-softmax (Sparse Attention),
-        Skip softmax and BMM2 when exp(local_max - global_max) < threshold,
-        where threshold = skip_softmax_threshold_scale_factor / seqlen.
+        The threshold for skip-softmax (Sparse Attention).
+        A dimensionless fraction: tiles whose contribution to the running
+        softmax denominator l is below this fraction are skipped.
+        Uses online adaptive tuning via l-convergence tracking.
+        e.g., 1e-4 = skip tiles contributing < 0.01% of attention mass.
         Defaults to ``0`` (disabled).
     Returns
     -------

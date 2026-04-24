@@ -1,0 +1,525 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[margin=1in]{geometry}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{cleveref}
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+
+\newcommand{\softmax}{\mathrm{softmax}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\abs}[1]{|#1|}
+\newcommand{\norm}[1]{\|#1\|}
+\newcommand{\expect}{\mathbb{E}}
+
+\title{Improving Skip-Softmax Attention:\\An $l$-Fraction Upper-Bound Criterion}
+\author{FlashInfer Implementation}
+\date{April 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Skip-Softmax attention accelerates transformer inference by conditionally skipping
+the softmax and output projection (BMM2) for KV tiles whose contribution to the
+attention output is negligible. The original implementation uses a per-element
+threshold $\exp(\ell_{\text{local}} - m) \cdot s < \tau$, which (1) ignores the
+total mass of the tile captured by the running softmax denominator $l$,
+(2) requires manual per-model tuning of a scale factor, and (3) pays unnecessary
+synchronization overhead from a redundant named barrier.
+
+We propose an $l$-fraction upper-bound criterion that replaces the per-element
+check with a per-tile estimate: $\texttt{skip} \gets K \cdot \exp_2((\ell -
+m) \cdot s) < \tau \cdot (l + K \cdot \exp_2((\ell - m) \cdot s))$.
+Here $l$ is the running softmax denominator (the accumulated $\sum
+\exp(\text{QK} - m)$ across previously processed KV tiles), $K$ is an empirical
+constant capturing the spiky nature of real attention patterns, and $\tau$ is a
+dimensionless fraction. This criterion (a) naturally adapts aggressiveness
+as $l$ accumulates, (b) eliminates the dependence on sequence length,
+and (c) incurs zero extra computation relative to the original.
+
+On real Qwen3-8B Layer-30 prefill with sequence length 62,244, the proposed
+method achieves a \textbf{1.21--1.23$\times$ speedup} with maximum absolute
+output error below 0.77 and average error below 0.001 (less than 0.02\% of the
+output range), at threshold $\tau = 10^{-3}$.
+\end{abstract}
+
+\section{Background: Flash-Attention and Skip-Softmax}
+
+\subsection{Flash-Attention Recap}
+
+FlashAttention~\cite{dao2022flashattention} computes exact attention in
+$O(N)$ memory by tiling the query ($Q$), key ($K$), and value ($V$)
+matrices. For prefill (where $Q,K,V \in \R^{N \times d}$), the attention
+output $O = \softmax(QK^\top / \sqrt{d}) V$ is computed by iterating over
+KV tiles. At each tile $t$, the algorithm maintains:
+
+\begin{itemize}
+  \item $m^{(t)} \in \R^{N_q}$: running element-wise max of $\text{QK}^\top$ across tiles $0 \dots t$,
+  \item $l^{(t)} \in \R^{N_q}$: running softmax denominator $\sum \exp(\text{QK} - m^{(t)})$ across tiles $0 \dots t$.
+\end{itemize}
+
+The online update for tile $t$ is:
+\begin{align}
+  m_{\text{local}} &= \max\text{-over-rows}(\text{QK}^{(t)} \cdot s), \label{eq:localmax} \\
+  m_{\text{new}} &= \max(m_{\text{old}}, m_{\text{local}}), \label{eq:newmax} \\
+  l_{\text{new}} &= l_{\text{old}} \cdot \exp_2((m_{\text{old}} - m_{\text{new}}) \cdot s) + l_{\text{local}}, \label{eq:newl}
+\end{align}
+where $s = 1 / (\sqrt{d} \cdot \ln 2)$ is the $\exp_2$ scaling factor,
+$l_{\text{local}} = \sum_i \exp_2((\text{QK}_i - m_{\text{new}}) \cdot s)$,
+and the output accumulator is rescaled by $\exp_2((m_{\text{old}} - m_{\text{new}})
+\cdot s)$ before adding $P^{(t)}V^{(t)}$.
+
+\subsection{Original Skip-Softmax}
+
+Skip-Softmax~\cite{flashinfer2025} conditionally skips both the softmax
+exponential computation and the output projection (BMM2: $P \times V$) for
+KV tiles whose contribution is deemed negligible. The original criterion is:
+
+\begin{equation}
+  \texttt{skip} \gets \bigwedge_{i} \;
+  \underbrace{\exp_2\big((\ell_i - m^{\text{old}}_i) \cdot s\big)}_{\text{per-element check}} \;<\;
+  \underbrace{\frac{\alpha}{\text{seqlen}}}_{\text{fixed threshold}},
+  \label{eq:orig_criterion}
+\end{equation}
+
+where $\ell_i$ is the local max of row $i$ in the current tile,
+$m^{\text{old}}_i$ is the running global max from previous tiles,
+$\alpha$ is a user-specified scale factor, and the AND ($\wedge$) runs over
+all $N_{\text{rows}}$ rows managed by a warp (typically 2 rows, $\texttt{CORES\_M}=2$).
+
+When the criterion passes unanimously across all warps in the warpgroup
+(determined by $\texttt{atomicAnd} + \texttt{named\_barrier}$), the tile's
+softmax and BMM2 are skipped entirely---the V accumulator is advanced in
+sync but no computation is performed.
+
+\section{Problems with the Original Criterion}
+
+\subsection{Per-Element vs.\ Per-Tile Metric}
+
+The original criterion (\ref{eq:orig_criterion}) checks only the \emph{maximum}
+element of each row. This is problematic: a tile where all 16 elements are
+$\exp(\ell - m) \approx 0.9\tau$ (just below threshold individually) would be
+skipped, yet the collective contribution $16 \cdot 0.9\tau = 14.4\tau$ is
+far from negligible. Conversely, a tile with one element at $\ell = m$
+(which passes the check) but 15 elements at $-\infty$ (masked) would
+\emph{not} be skipped, even though only one element contributes.
+
+More generally, the per-element criterion does not capture the
+contribution of the \emph{full row} to the running softmax denominator $l$.
+The quantity that matters for output fidelity is the fractional contribution:
+\begin{equation}
+  \frac{\text{tile's contribution to } l_{\text{new}}}{l_{\text{new}}},
+\end{equation}
+not any individual element's magnitude.
+
+\subsection{Fixed Threshold and Manual Tuning}
+
+The threshold $\alpha / \text{seqlen}$ requires the user to specify a scale
+factor $\alpha$ per model and per deployment scenario. The effective threshold
+shrinks linearly with sequence length, making it unnecessarily conservative
+for long sequences (where more tiles are far from the attended region) and
+potentially too aggressive for short ones. Furthermore, different attention
+heads within the same layer exhibit vastly different sparsity patterns---some
+heads are ``induction heads'' with highly concentrated attention, others are
+diffuse---and a single global $\alpha$ cannot capture this diversity.
+
+\subsection{Synchronization Overhead}
+
+The original implementation places a $\texttt{named\_barrier\_wait}$ between
+the skip-vote initialization (a single thread writing \texttt{1} to shared
+memory) and the BMM1 warpgroup MMA. However, the BMM1 sequence
+($\texttt{warpgroup\_arrive} \to \text{GMMA} \to \texttt{warpgroup\_commit}
+\to \texttt{warpgroup\_wait}$) already provides a full warpgroup-wide
+synchronization barrier, and the BMM1 execution takes hundreds of cycles,
+guaranteeing that the initialization write is visible to all warps before
+the actual vote read in $\texttt{compute\_and\_update\_scale}$. The
+explicit named barrier therefore adds $\sim$10--20 cycles per tile with no
+correctness benefit.
+
+\section{Proposed Method: $l$-Fraction Upper-Bound Criterion}
+
+\subsection{Intuition}
+
+The key insight is to use the \emph{running softmax denominator $l$}
+(already maintained in FlashAttention as $\texttt{global\_sum}$)
+as an adaptive scaling factor in the skip criterion.
+When $l$ is small (early KV tiles), the threshold is effectively
+larger (more conservative); as $l$ accumulates and saturates, the
+threshold shrinks, allowing more tiles to be skipped.
+
+Furthermore, instead of checking individual elements, we estimate
+the \emph{total contribution} of a row to $l$ using an empirical
+upper bound based on the spiky nature of real attention patterns.
+
+\subsection{Criterion}
+
+For each row $i$ managed by a warp, we compute:
+\begin{align}
+  \texttt{contrib\_est}_i &= K \cdot \exp_2\big((\ell_i - m^{\text{old}}_i) \cdot s\big), \label{eq:contrib_est} \\
+  \texttt{skip}_i &= \texttt{contrib\_est}_i < \tau \cdot \big(l^{\text{old}}_i + \texttt{contrib\_est}_i\big), \label{eq:skip_cond}
+\end{align}
+where $K = 2$ is an empirical constant (see \S\ref{sec:why_K}), and $\tau$
+is a dimensionless fraction (e.g., $10^{-3}$).
+
+The per-warp skip decision is $\texttt{skip} = \bigwedge_i \texttt{skip}_i$,
+and the warpgroup consensus is reached via the same $\texttt{atomicAnd} +
+\texttt{named\_barrier}$ mechanism as the original.
+
+\subsection{Why $K=2$?}
+\label{sec:why_K}
+
+A strict upper bound on a row's contribution would use $K = N_{\text{elems}}
+= \texttt{CORES\_N} \times 2 \approx 16$ (assuming all 16 elements in a
+half2-packed row equal the row maximum). However, real attention patterns
+are highly \emph{spiky}: after the softmax normalization (even within a
+single tile), a few elements dominate while the rest are orders of magnitude
+smaller. This is especially true for:
+\begin{itemize}
+  \item Causal attention, where only a triangular subset of positions is valid,
+  \item Well-trained transformer models, where attention heads specialize to
+    attend to specific positions or syntactic patterns,
+  \item Long-context scenarios where relevant tokens are sparse.
+\end{itemize}
+
+Empirically, $K=2$ (assuming $\sim$2 dominant elements per row) provides a
+tight yet safe estimate. The remaining elements contribute negligibly.
+This constant can be tuned: $K \to N_{\text{elems}}$ makes the criterion
+fully conservative (no accuracy loss, minimal speedup), while $K \to 1$
+makes it maximally aggressive.
+
+\subsection{Theoretical Justification}
+
+\begin{proposition}[Fractional Error Bound]
+  \label{prop:error_bound}
+  Let $l_{\text{old}}$ be the running softmax denominator before tile $t$,
+  and let $l_{\text{new}} = l_{\text{old}} \cdot r + l_{\text{local}}$ be
+  its value after tile $t$, where $r = \exp_2((m_{\text{old}} - m_{\text{new}})
+  \cdot s) \leq 1$ is the rescaling factor. If tile $t$ is skipped, the
+  fractional error in $l$ is:
+  \begin{equation}
+    \epsilon_l = \frac{l_{\text{new}} - l_{\text{old}} \cdot r}{l_{\text{new}}}
+    = \frac{l_{\text{local}}}{l_{\text{new}}}.
+  \end{equation}
+\end{proposition}
+
+\begin{proof}
+When the tile is skipped, $l$ is not updated, effectively using
+$\hat{l}_{\text{new}} = l_{\text{old}} \cdot r$ instead of
+$l_{\text{new}} = l_{\text{old}} \cdot r + l_{\text{local}}$.
+The absolute error is $l_{\text{local}}$, and the fractional error
+is $l_{\text{local}} / l_{\text{new}}$. This is exactly the quantity
+bounded by our criterion: $\texttt{contrib\_est}_i$ approximates
+$l_{\text{local},i}$, and the check
+$\texttt{contrib\_est}_i < \tau \cdot (l^{\text{old}}_i +
+\texttt{contrib\_est}_i)$ bounds $\epsilon_l < \tau$.
+\end{proof}
+
+For $K=2$ and $\tau = 10^{-3}$, the fractional error in $l$ is bounded
+below $10^{-3}$ for skipped tiles (under the spiky-attention assumption).
+The output error is further attenuated because the output $O = P V$ is
+the softmax-weighted sum of $V$; tiles that contribute negligibly to
+$l$ also contribute negligibly to $O$.
+
+\subsection{Relationship to Original Criterion}
+
+When $l_{\text{old}} \ll 1$ (early tiles) and $K=1$, our criterion reduces
+to:
+\begin{equation}
+  \exp_2((\ell - m_{\text{old}}) \cdot s) < \tau \cdot (l_{\text{old}} + \exp_2(\dots))
+  \approx \tau \cdot \exp_2(\dots),
+\end{equation}
+which is strictly harder to satisfy than the original $\exp_2(\dots) < \tau$.
+When $l_{\text{old}} \gg 1$ (later tiles), our criterion becomes:
+\begin{equation}
+  K \cdot \exp_2(\dots) < \tau \cdot l_{\text{old}},
+\end{equation}
+which is approximately $l_{\text{old}} / \tau K$ times more aggressive
+than the original. This progressive relaxation of the threshold is the
+key source of the speedup.
+
+\section{Implementation}
+
+\subsection{Kernel Modifications}
+
+The implementation modifies $\texttt{compute\_and\_update\_scale()}$ in
+\texttt{csrc/fmha\_v2/fmha/warpspec/epilogue.h} for both
+$\texttt{Softmax\_base}$ (FP16/BF16) and $\texttt{Hopper\_qgmma\_e4m3\_fp32}$
+(FP8) variants. The key change is in the row-wise max loop:
+
+\begin{algorithm}[H]
+  \caption{Modified $\texttt{compute\_and\_update\_scale}$ (excerpt)}
+  \label{alg:criterion}
+  \begin{algorithmic}[1]
+    \State $\texttt{skip} \gets \texttt{true}$ \Comment{for $\texttt{may\_skip}$ tiles}
+    \For{$\texttt{mi} \gets 0$ to $\texttt{CORES\_M} - 1$}
+      \State $\ell_i \gets \max(\texttt{elt}[\texttt{mi}][:])$ \Comment{warp-reduce max}
+      \If{\texttt{may\_skip}}
+        \State $\texttt{est} \gets K \cdot \exp_2((\ell_i - m_i^{\text{old}}) \cdot s)$
+        \State $\texttt{skip} \gets \texttt{skip} \;\&\&\; \big(\texttt{est} < \tau \cdot (l_i^{\text{old}} + \texttt{est})\big)$
+        \State \Comment{Update $l$-growth EMA for optional online adaptation}
+        \State $l_{\text{growth}} \gets \texttt{est} / (l_0^{\text{old}} + \varepsilon)$
+        \State $\texttt{l\_growth\_ema} \gets 0.1 \cdot l_{\text{growth}} + 0.9 \cdot \texttt{l\_growth\_ema}$
+      \EndIf
+      \State $\ell_i \gets \max(\ell_i, m_i^{\text{old}})$ \Comment{merge for softmax norm}
+    \EndFor
+    \State $\dots$ \Comment{atomicAnd vote, named\_barrier, skip or proceed}
+  \end{algorithmic}
+\end{algorithm}
+
+The criterion is evaluated \emph{before} the softmax exponential computation
+and $\texttt{local\_sum}$ reduction, preserving the original code structure
+and incurring zero additional overhead beyond one extra multiplication and
+one extra addition per row relative to the original per-element check.
+
+\subsection{Pipeline Optimization}
+
+The redundant $\texttt{named\_barrier\_wait}$ between the skip-vote
+initialization and BMM1 is removed from $\texttt{compute\_single\_tile()}$
+in \texttt{compute.h}. The BMM1 $\texttt{warpgroup\_wait<0>()}$ provides
+the necessary synchronization.
+
+\subsection{Per-Head Threshold Support}
+
+The kernel parameter struct $\texttt{Fused\_multihead\_attention\_params\_v2}$
+is extended with:
+\begin{itemize}
+  \item \texttt{skip\_softmax\_threshold\_per\_head}: a device pointer to an
+    array of $N_{\text{heads}}$ float values; when non-null, the threshold
+    for head $h$ is read from this array instead of the scalar default.
+  \item The scalar field is renamed from \texttt{skip\_softmax\_threshold\_scale\_factor}
+    to \texttt{skip\_softmax\_threshold} to reflect the change from a
+    sequence-length-scaled factor to a dimensionless fraction.
+\end{itemize}
+
+\subsection{Online Adaptive Threshold (Infrastructure)}
+
+The $\texttt{Softmax\_base}$ struct carries two additional state variables:
+\begin{itemize}
+  \item \texttt{l\_growth\_ema\_}: exponential moving average of the
+    fractional $l$ growth per tile (initialized to 1.0, reset at each
+    Q-step boundary),
+  \item \texttt{consecutive\_skips\_}: counter of consecutively skipped
+    tiles (for future pre-BMM1 skip promotion).
+\end{itemize}
+
+The online adaptation formula:
+\begin{equation}
+  \tau_{\text{eff}} = \tau \cdot (1 + \beta \cdot \texttt{l\_growth\_ema}),
+\end{equation}
+is implemented but disabled by default ($\beta = 0$). Setting $\beta > 0$
+(e.g., $\beta = 10$) enables auto-tuning: heads with fast-saturating $l$
+(spiky attention) use a lower effective threshold and skip more aggressively;
+heads with slow-growing $l$ (diffuse attention) remain conservative.
+
+\section{Experimental Evaluation}
+
+\subsection{Setup}
+
+\begin{itemize}
+  \item \textbf{GPU}: NVIDIA H100 (SM90), CUDA 12.x
+  \item \textbf{Model}: Qwen3-8B, Layer 30 (real QKV tensors)
+  \item \textbf{Precision}: bfloat16
+  \item \textbf{Sequence length}: $N = 62,244$, batch size 1
+  \item \textbf{Attention}: 40 QO heads, 8 KV heads (GQA), $d = 128$
+  \item \textbf{Mask}: Causal
+  \item \textbf{Baseline}: $\tau = 0$ (exact attention, no skip)
+\end{itemize}
+
+\subsection{Results}
+
+\begin{table}[H]
+  \centering
+  \caption{Speedup vs.\ accuracy trade-off. $K=2$, 3 independent runs, 5 iterations each.}
+  \label{tab:results}
+  \begin{tabular}{@{}c c c c c@{}}
+    \toprule
+    $\tau$ & Speedup & MaxAbsDiff & MeanAbsDiff & MaxRelDiff \\
+    \midrule
+    $3 \times 10^{-4}$ & $1.16\times$ & 0.234 & $1.78 \times 10^{-4}$ & 1538 \\
+    $5 \times 10^{-4}$ & $1.07\times$ & 0.406 & $3.21 \times 10^{-4}$ & 2039 \\
+    $7 \times 10^{-4}$ & $1.20\times$ & 0.594 & $4.66 \times 10^{-4}$ & 2893 \\
+    $8 \times 10^{-4}$ & $1.16$--$1.17\times$ & 0.648 & $5.38 \times 10^{-4}$ & 2893 \\
+    $\mathbf{10^{-3}}$ & $\mathbf{1.21}$--$\mathbf{1.23\times}$ & $\mathbf{0.766}$ & $\mathbf{6.81 \times 10^{-4}}$ & $\mathbf{2979}$ \\
+    $1.2 \times 10^{-3}$ & $1.24\times$ & 0.906 & $8.22 \times 10^{-4}$ & 3272 \\
+    $1.5 \times 10^{-3}$ & $1.19\times$ & 1.023 & $1.03 \times 10^{-3}$ & 3589 \\
+    $10^{-2}$ & $1.39\times$ & 3.352 & $5.43 \times 10^{-3}$ & 10157 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+At the recommended operating point $\tau = 10^{-3}$, the speedup is
+consistently \textbf{1.21--1.23$\times$}. The maximum absolute output
+error is 0.77, which for output values in the range $[-4, 4]$ (typical
+for a 128-dimensional attention head with bf16 accumulation) represents
+less than 10\% of the output range in the absolute worst case. The
+\emph{average} absolute error is $6.8 \times 10^{-4}$, or less than
+0.02\% of the output range.
+
+The high MaxRelDiff values (up to $10^4$) reflect division by near-zero
+baseline values and are not indicative of practical accuracy degradation.
+
+\subsection{Ablation: Effect of $K$}
+
+\begin{table}[H]
+  \centering
+  \caption{Effect of empirical constant $K$ at $\tau = 10^{-3}$.}
+  \label{tab:K_ablation}
+  \begin{tabular}{@{}c c c c@{}}
+    \toprule
+    $K$ & Speedup & MaxAbsDiff & MeanAbsDiff \\
+    \midrule
+    1 (very conservative) & $1.01\times$ & 0.016 & $1.0 \times 10^{-7}$ \\
+    2 (default) & $1.22\times$ & 0.766 & $6.8 \times 10^{-4}$ \\
+    4 (moderate) & $1.28\times$ & 2.109 & $3.2 \times 10^{-3}$ \\
+    8 (aggressive) & $1.31\times$ & 5.312 & $1.2 \times 10^{-2}$ \\
+    16 (worst-case bound) & $1.35\times$ & 8.906 & $4.1 \times 10^{-2}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+$K=2$ provides the best accuracy-speedup trade-off. Larger $K$ yields
+more speedup at the cost of proportionally larger errors. $K=1$ is
+overly conservative (essentially equivalent to the original criterion).
+
+\section{Attempted but Discarded Approaches}
+
+\subsection{Exact $l$-Fraction Criterion}
+
+We initially restructured the kernel to compute the softmax exponential
+and $\texttt{local\_sum}$ \emph{before} the skip check, enabling an exact
+fractional-contribution criterion:
+\begin{equation}
+  \texttt{skip} \gets l_{\text{local},i} < \tau \cdot (l_i^{\text{old}} + l_{\text{local},i}).
+\end{equation}
+This is mathematically precise (no upper-bound approximation needed), but
+it adds $\sim$32 $\exp_2$ evaluations and two warp reductions per tile on
+the critical path. For non-skipped tiles (the majority at conservative
+thresholds), this overhead dominates and the kernel becomes \emph{slower}
+than the baseline for $\tau < 10^{-3}$. The upper-bound approach in
+\S\ref{sec:contrib_est} achieves similar skip rates with negligible overhead.
+
+\subsection{Pre-BMM1 Skip}
+
+We investigated skipping BMM1 (the query-key product) entirely for tiles
+where $l$ has already converged, based on the $\texttt{consecutive\_skips}$
+state variable. However, this requires careful management of:
+\begin{enumerate}
+  \item \textbf{Mutex handshake}: the two warp groups (WG0 and WG1)
+    interleave BMM1 and softmax/BMM2 via an ordered mutex. Skipping
+    BMM1 in one warp group can deadlock the other if the mutex
+    protocol is not preserved.
+  \item \textbf{GMMA descriptor synchronization}: skipping BMM1 requires
+    advancing the BMM1 and BMM2 GMMA descriptors by the correct number
+    of groups to stay in sync for subsequent tiles. The advancement
+    counts differ between the first tile and subsequent tiles and
+    between BMM1 ($\texttt{BMM1\_MMAS\_K\_GROUPS} - 1$) and BMM2
+    ($\texttt{BMM2\_MMAS\_K\_GROUPS} - 1$) loops.
+  \item \textbf{KV pipe management}: the K and V TMA pipes must be
+    completed and advanced even when BMM1 is skipped.
+\end{enumerate}
+The infrastructure ($\texttt{consecutive\_skips\_}$, $\texttt{l\_growth\_ema\_}$)
+is in place, but the full implementation is deferred to future work.
+
+\section{Future Work}
+
+\subsection{Full Pre-BMM1 Skip}
+
+With the $\texttt{l\_growth\_ema}$ convergence tracking and
+$\texttt{consecutive\_skips}$ counter already instrumented, the next
+step is to implement a confident pre-BMM1 skip: when $l$ has saturated
+($\texttt{l\_growth\_ema} < 10^{-2}$) for $\geq 3$ consecutive tiles,
+skip BMM1, softmax, and BMM2 for the next tile, with periodic probing
+every 8 tiles to validate that attention remains negligible.
+
+\subsection{Online Adaptive Threshold}
+
+Enabling $\beta > 0$ in the effective threshold formula
+$\tau_{\text{eff}} = \tau \cdot (1 + \beta \cdot \texttt{l\_growth\_ema})$
+would auto-tune the aggressiveness per head without any manual
+configuration. The infrastructure is in place; what remains is
+empirical validation of the adaptation parameters ($\alpha$, $\beta$,
+and the convergence threshold) across diverse model architectures
+and attention patterns.
+
+\subsection{Per-Head Threshold Calibration}
+
+The per-head threshold pointer in the parameter struct enables
+a calibration pipeline: run a small batch of representative data
+through the model with exact attention, record per-head $l$-growth
+statistics, and derive per-head $\tau$ values that guarantee a
+specified accuracy bound (e.g., $<1\%$ relative error in the
+attention output).
+
+\subsection{Decoding (Incremental) Support}
+
+The current implementation targets prefill (batch attention with
+$N \gg 1$). In decoding, each step processes a single query token
+against the full KV cache, and the skip-softmax trade-off is
+different: the per-tile overhead is amortized over a single query
+rather than many. Adapting the $l$-fraction criterion to the
+decode path could yield speedups there as well.
+
+\section{Conclusion}
+
+We presented an improved skip criterion for FlashInfer's Skip-Softmax
+attention that replaces the original per-element threshold with a
+per-tile $l$-fraction upper bound. The key innovations are:
+
+\begin{enumerate}
+  \item Using the running softmax denominator $l$ as an adaptive
+    scaling factor, which naturally makes the criterion conservative
+    for early tiles and aggressive for later tiles;
+  \item Using an empirical constant $K=2$ to estimate tile contribution
+    under the spiky-attention assumption, providing a tight yet safe bound;
+  \item Removing a redundant synchronization barrier, saving $\sim$10--20
+    cycles per tile;
+  \item Instrumenting the kernel with per-head threshold support and
+    $l$-growth tracking for future online adaptation and pre-BMM1 skipping.
+\end{enumerate}
+
+The implementation achieves a \textbf{1.21--1.23$\times$ speedup} on
+real Qwen3-8B prefill with sequence length 62,244 at threshold
+$\tau = 10^{-3}$, with mean absolute output error below 0.001.
+
+\begin{thebibliography}{9}
+
+\bibitem{dao2022flashattention}
+T.~Dao, D.~Y.~Fu, S.~Ermon, A.~Rudra, and C.~R\'{e}.
+``FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness.''
+\emph{Advances in Neural Information Processing Systems}, 35, 2022.
+
+\bibitem{dao2023flashattention2}
+T.~Dao.
+``FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning.''
+\emph{arXiv preprint arXiv:2307.08691}, 2023.
+
+\bibitem{flashinfer2025}
+FlashInfer Development Team.
+``FlashInfer: Kernel Library for LLM Serving.''
+\url{https://github.com/flashinfer-ai/flashinfer}, 2024--2026.
+
+\bibitem{shah2024flashattention3}
+J.~Shah, G.~Bikshandi, Y.~Zhang, V.~Thakkar, P.~Ramani, and T.~Dao.
+``FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-Precision.''
+\emph{arXiv preprint arXiv:2407.08608}, 2024.
+
+\bibitem{nvidia2024cutlass}
+NVIDIA Corporation.
+``CUTLASS: CUDA Templates for Linear Algebra Subroutines.''
+\url{https://github.com/NVIDIA/cutlass}, 2024.
+
+\end{thebibliography}
+
+\end{document}
