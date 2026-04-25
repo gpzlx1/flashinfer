@@ -272,8 +272,7 @@ struct Softmax_base {
   // Both sides are in sum-of-exp space → self-limiting, no collapse.
   template <bool IS_FIRST_COL>
   inline __device__ bool compute_and_update_scale(float (&global_max)[Mma_tile_p::CORES_M],
-                                                  float (&global_sum)[Mma_tile_p::CORES_M],
-                                                  uint32_t* skip_softmax_vote) {
+                                                  float (&global_sum)[Mma_tile_p::CORES_M]) {
     float const scale = reinterpret_cast<float const&>(scale_bmm1_);
 
     // whether this warpgroup skips the softmax
@@ -361,12 +360,7 @@ struct Softmax_base {
 #ifdef SKIP_SOFTMAX_STAT
       total_blocks++;
 #endif
-      skip = __all_sync(0xffffffff, skip);
-      if (threadIdx.x % 32 == 0) {
-        atomicAnd(skip_softmax_vote, uint32_t(skip));
-      }
-      named_barrier_wait(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128);
-      skip = *((uint32_t volatile*)skip_softmax_vote);
+      skip = named_barrier_and(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
       if (skip) {
 #ifdef SKIP_SOFTMAX_STAT
         skipped_blocks++;
@@ -740,8 +734,7 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
   // The softmax exp uses FP8 quantization scale (q_scale_s_) for dequant-aware computation.
   template <bool IS_FIRST_COL>
   inline __device__ bool compute_and_update_scale(float (&global_max)[Mma_tile_p::CORES_M],
-                                                  float (&global_sum)[Mma_tile_p::CORES_M],
-                                                  uint32_t* skip_softmax_vote) {
+                                                  float (&global_sum)[Mma_tile_p::CORES_M]) {
     float const scale = reinterpret_cast<float const&>(this->scale_bmm1_);
     float(&local_max_)[Mma_tile_p::CORES_M] = this->local_max_;
     float(&local_sum_)[Mma_tile_p::CORES_M] = this->local_sum_;
@@ -832,12 +825,7 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
 #ifdef SKIP_SOFTMAX_STAT
       this->total_blocks++;
 #endif
-      skip = __all_sync(0xffffffff, skip);
-      if (threadIdx.x % 32 == 0) {
-        atomicAnd(skip_softmax_vote, uint32_t(skip));
-      }
-      named_barrier_wait(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128);
-      skip = *((uint32_t volatile*)skip_softmax_vote);
+      skip = named_barrier_and(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
       if (skip) {
 #ifdef SKIP_SOFTMAX_STAT
         this->skipped_blocks++;

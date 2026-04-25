@@ -390,11 +390,6 @@ struct Kernel_traits {
     // Mutex
     OrderedMutex compute_mutex;
 
-    // 4 warps in a warpgroup vote to an atomic variable in shared memory
-    // to decide whether to skip this STEP_KV. Double-buffered to avoid races between consecutive
-    // KV_STEPS.
-    uint32_t skip_softmax_votes[2][NUM_COMPUTE_GROUPS];
-
     inline __device__ void init(int tid0) {
 #pragma unroll
       for (int i = 0; i < NUM_COMPUTE_GROUPS; i++) {
@@ -563,11 +558,6 @@ struct Kernel_traits_Hopper_qgmma_e4m3_fp32
 
     // Mutex
     OrderedMutex compute_mutex;
-
-    // 4 warps in a warpgroup vote to an atomic variable in shared memory
-    // to decide whether to skip this STEP_KV. Double-buffered to avoid races between consecutive
-    // STEP_KVs.
-    uint32_t skip_softmax_votes[2][Base::NUM_COMPUTE_GROUPS];
 
     inline __device__ void init(int tid0) {
 #pragma unroll

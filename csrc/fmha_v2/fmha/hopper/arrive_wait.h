@@ -78,6 +78,25 @@ inline __device__ void named_barrier_wait(uint32_t BARRIER_ID, uint32_t NUM_THRE
   }
 }
 
+inline __device__ bool named_barrier_and(uint32_t BARRIER_ID, uint32_t NUM_THREADS, bool pred) {
+  if (NUM_THREADS <= 1) {
+    return pred;
+  }
+
+  uint32_t result;
+  uint32_t pred_u32 = pred ? 1 : 0;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred p_in, p_out;\n\t"
+      "setp.ne.u32 p_in, %2, 0;\n\t"
+      "bar.red.and.pred p_out, %1, %3, p_in;\n\t"
+      "selp.u32 %0, 1, 0, p_out;\n\t"
+      "}"
+      : "=r"(result)
+      : "r"(BARRIER_ID), "r"(pred_u32), "r"(NUM_THREADS));
+  return result != 0;
+}
+
 // it is executed per thread, i.e., each thread can call and init a barrier.
 // need a bar.sync after using it.
 inline __device__ void bar_create(void* bar_ptr, int init_count) {

@@ -178,8 +178,7 @@ struct Compute {
       params, ctile_p, softmax, ctile_o, p_max, p_sum, tidx, actual_kv_seqlen, alibi_head_scale, \
       USE_CUSTOM_MASK ? (head_info.mask_sum_s + q_step_idx * STEP_Q + local_q_tile_offset)       \
                       : (q_step_idx * STEP_Q + head_info.q_tile_offset),                         \
-      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor,                         \
-      &shared->skip_softmax_votes[kv_step_idx & 1][warpgroup_id], IS_LAST);
+      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, IS_LAST);
 
   ////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -432,14 +431,7 @@ struct Compute {
       float (&p_max)[Mma_tile_p::CORES_M], float (&p_sum)[Mma_tile_p::CORES_M], int const tidx,
       int const actual_kv_seqlen, float const alibi_head_scale, int const row_offset,
       int const col_offset, int const sage_scale_row, Circular_buffer_q_reader& cbr,
-      Circular_buffer_kv_reader& cbr_v, OrderedMutexAccessor& mutex, uint32_t* skip_softmax_vote,
-      bool complete = false) {
-    // Skip-softmax vote initialization
-    if (tidx == 0) {
-      // Synchronization between init and first vote is provided by BMM1's warpgroup_wait<0>(),
-      // which acts as a full warpgroup barrier. No explicit barrier needed here.
-      *skip_softmax_vote = 1;
-    }
+      Circular_buffer_kv_reader& cbr_v, OrderedMutexAccessor& mutex, bool complete = false) {
 // load the scales of K/V from global memory
 #define LOAD_SCALES_KV(dst, which, blocks_per_step, block_size)                            \
   if constexpr (block_size > 0) {                                                          \
@@ -470,11 +462,6 @@ struct Compute {
 
     // Ctile_p is only used once by each n step.
     ctile_p.clear();
-
-    // The skip_softmax_vote init-to-read synchronization is provided by the BMM1
-    // warpgroup_wait<0>() below, which acts as a full warpgroup barrier.
-    // The named_barrier between init and BMM1 is therefore redundant — removing it
-    // saves ~10-20 cycles per tile.
 
     // BMM1 (Q x K').
     warpgroup_arrive();
@@ -537,7 +524,7 @@ struct Compute {
                                              actual_kv_seqlen, row_offset, col_offset);
 
     // Softmax Exp, max/sum, and update scales. If returns false we skip the rest.
-    if (!softmax.compute_and_update_scale<IS_FIRST_COL>(p_max, p_sum, skip_softmax_vote)) {
+    if (!softmax.compute_and_update_scale<IS_FIRST_COL>(p_max, p_sum)) {
       if constexpr (ENABLE_MUTEX && Kernel_traits::ELEMENT_BYTES == 1) {
         // Notify another warpgroup to execute QGMMA.
         mutex.named_bar_arrive();
