@@ -4328,8 +4328,9 @@ def trtllm_fmha_v2_prefill(
         The threshold for skip-softmax (Sparse Attention).
         A dimensionless fraction: tiles whose contribution to the running
         softmax denominator l is below this fraction are skipped.
-        Uses online adaptive tuning via l-convergence tracking.
         e.g., 1e-4 = skip tiles contributing < 0.01% of attention mass.
+        Very small thresholds may run the exact attention kernel to avoid
+        skip-gating overhead.
         Defaults to ``0`` (disabled).
     Returns
     -------

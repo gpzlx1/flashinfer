@@ -41,6 +41,10 @@ using Attention_input_layout = fmha::Attention_input_layout;
 using Kv_block_array = fmha::Kv_block_array;
 using AlignedAllocator = flashinfer::AlignedAllocator;
 
+// Tiny l-fraction thresholds rarely skip enough tiles to amortize the extra vote/control-flow
+// work. Keep them on the exact kernel path so opt-in skip-softmax does not regress latency.
+static constexpr float kSkipSoftmaxMinUsefulThreshold = 5.0e-4f;
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // set_params - copied exactly from fused_multihead_attention.cpp
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -276,8 +280,9 @@ static inline void determine_launch_params(
     launch_params.use_granular_tiling = false;
   }
 
-  // Enable skip softmax attention or not.
-  launch_params.enable_skip_softmax = skip_softmax_threshold_scale_factor > 0.f;
+  // Enable skip softmax attention only when the threshold is large enough to amortize gating.
+  launch_params.enable_skip_softmax =
+      skip_softmax_threshold_scale_factor >= kSkipSoftmaxMinUsefulThreshold;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

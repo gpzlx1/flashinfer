@@ -174,12 +174,11 @@ struct Compute {
   cbr_v.advance();
 
 #define COMPUTE_SINGLE_TILE(IS_FIRST_COL, APPLY_MASK, ENABLE_SKIP_VOTE, IS_LAST)                 \
-  compute_single_tile<IS_FIRST_COL, APPLY_MASK>(                                                 \
+  compute_single_tile<IS_FIRST_COL, APPLY_MASK, ENABLE_SKIP_VOTE>(                               \
       params, ctile_p, softmax, ctile_o, p_max, p_sum, tidx, actual_kv_seqlen, alibi_head_scale, \
       USE_CUSTOM_MASK ? (head_info.mask_sum_s + q_step_idx * STEP_Q + local_q_tile_offset)       \
                       : (q_step_idx * STEP_Q + head_info.q_tile_offset),                         \
-      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, ENABLE_SKIP_VOTE,        \
-      IS_LAST);
+      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, IS_LAST);
 
   ////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -397,11 +396,21 @@ struct Compute {
           }
           ctile_o.increment_gmma_desc_group();
 
+          bool const apply_mask =
+              kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start;
           bool const enable_tile_skip_vote = enable_skip_softmax_vote && li >= tail_first_blocks;
-          if (kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start) {
-            COMPUTE_SINGLE_TILE(false, true, enable_tile_skip_vote, li == total_kv_tiles - 1);
+          if (enable_tile_skip_vote) {
+            if (apply_mask) {
+              COMPUTE_SINGLE_TILE(false, true, true, li == total_kv_tiles - 1);
+            } else {
+              COMPUTE_SINGLE_TILE(false, false, true, li == total_kv_tiles - 1);
+            }
           } else {
-            COMPUTE_SINGLE_TILE(false, false, enable_tile_skip_vote, li == total_kv_tiles - 1);
+            if (apply_mask) {
+              COMPUTE_SINGLE_TILE(false, true, false, li == total_kv_tiles - 1);
+            } else {
+              COMPUTE_SINGLE_TILE(false, false, false, li == total_kv_tiles - 1);
+            }
           }
 
           KV_TILE_COMPLETE();
@@ -435,14 +444,13 @@ struct Compute {
 
   ////////////////////////////////////////////////////////////////////////////////////////////////
 
-  template <bool IS_FIRST_COL, bool APPLY_MASK, typename Params>
+  template <bool IS_FIRST_COL, bool APPLY_MASK, bool ENABLE_SKIP_VOTE, typename Params>
   inline __device__ void compute_single_tile(
       Params params, Compute_tile_p& ctile_p, Softmax& softmax, Compute_tile_o& ctile_o,
       float (&p_max)[Mma_tile_p::CORES_M], float (&p_sum)[Mma_tile_p::CORES_M], int const tidx,
       int const actual_kv_seqlen, float const alibi_head_scale, int const row_offset,
       int const col_offset, int const sage_scale_row, Circular_buffer_q_reader& cbr,
-      Circular_buffer_kv_reader& cbr_v, OrderedMutexAccessor& mutex,
-      bool const enable_skip_softmax_vote, bool complete = false) {
+      Circular_buffer_kv_reader& cbr_v, OrderedMutexAccessor& mutex, bool complete = false) {
 // load the scales of K/V from global memory
 #define LOAD_SCALES_KV(dst, which, blocks_per_step, block_size)                            \
   if constexpr (block_size > 0) {                                                          \
@@ -535,7 +543,7 @@ struct Compute {
                                              actual_kv_seqlen, row_offset, col_offset);
 
     // Softmax Exp, max/sum, and update scales. If returns false we skip the rest.
-    if (!softmax.compute_and_update_scale<IS_FIRST_COL>(p_max, p_sum, enable_skip_softmax_vote)) {
+    if (!softmax.template compute_and_update_scale<IS_FIRST_COL, ENABLE_SKIP_VOTE>(p_max, p_sum)) {
       if constexpr (ENABLE_MUTEX && Kernel_traits::ELEMENT_BYTES == 1) {
         // Notify another warpgroup to execute QGMMA.
         mutex.named_bar_arrive();
