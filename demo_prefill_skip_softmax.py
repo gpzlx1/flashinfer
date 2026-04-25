@@ -192,7 +192,7 @@ def main() -> None:
     parser.add_argument(
         "--epsilons",
         type=str,
-        default="0,1e-6,1e-5,1e-4,1e-3,3e-3,5e-3,1e-2,1e-1,5e-1",
+        default="0,1e-6,1e-5,1e-4,1e-3,3e-3,5e-3,1e-2,1e-1,5e-1,9e-1",
         help="Comma-separated epsilon list (dimensionless l-fraction threshold, e.g., 1e-4 = skip tiles with <0.01%% contribution)",
     )
     parser.add_argument("--q-path", type=str, default="")
