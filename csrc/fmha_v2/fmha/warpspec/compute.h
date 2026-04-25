@@ -173,12 +173,12 @@ struct Compute {
   cbr_k.advance();                        \
   cbr_v.advance();
 
-#define COMPUTE_SINGLE_TILE(IS_FIRST_COL, APPLY_MASK, IS_LAST)                                \
+#define COMPUTE_SINGLE_TILE(IS_FIRST_COL, APPLY_MASK, ENABLE_SKIP_VOTE, IS_LAST)                 \
   compute_single_tile<IS_FIRST_COL, APPLY_MASK>(                                                 \
       params, ctile_p, softmax, ctile_o, p_max, p_sum, tidx, actual_kv_seqlen, alibi_head_scale, \
       USE_CUSTOM_MASK ? (head_info.mask_sum_s + q_step_idx * STEP_Q + local_q_tile_offset)       \
                       : (q_step_idx * STEP_Q + head_info.q_tile_offset),                         \
-      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, enable_skip_softmax_vote, \
+      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, ENABLE_SKIP_VOTE,        \
       IS_LAST);
 
   ////////////////////////////////////////////////////////////////////////////////////////////////
@@ -376,9 +376,9 @@ struct Compute {
         kv_step_idx = kv_idx_of(0);
         K_TILE_WAIT();
         if (kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start) {
-          COMPUTE_SINGLE_TILE(true, true, total_kv_tiles == 1);
+          COMPUTE_SINGLE_TILE(true, true, false, total_kv_tiles == 1);
         } else {
-          COMPUTE_SINGLE_TILE(true, false, total_kv_tiles == 1);
+          COMPUTE_SINGLE_TILE(true, false, false, total_kv_tiles == 1);
         }
         KV_TILE_COMPLETE();
 
@@ -395,10 +395,11 @@ struct Compute {
           }
           ctile_o.increment_gmma_desc_group();
 
+          bool const enable_tile_skip_vote = enable_skip_softmax_vote && li >= tail_first_blocks;
           if (kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start) {
-            COMPUTE_SINGLE_TILE(false, true, li == total_kv_tiles - 1);
+            COMPUTE_SINGLE_TILE(false, true, enable_tile_skip_vote, li == total_kv_tiles - 1);
           } else {
-            COMPUTE_SINGLE_TILE(false, false, li == total_kv_tiles - 1);
+            COMPUTE_SINGLE_TILE(false, false, enable_tile_skip_vote, li == total_kv_tiles - 1);
           }
 
           KV_TILE_COMPLETE();
