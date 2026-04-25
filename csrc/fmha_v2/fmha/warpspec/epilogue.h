@@ -272,7 +272,8 @@ struct Softmax_base {
   // Both sides are in sum-of-exp space → self-limiting, no collapse.
   template <bool IS_FIRST_COL>
   inline __device__ bool compute_and_update_scale(float (&global_max)[Mma_tile_p::CORES_M],
-                                                  float (&global_sum)[Mma_tile_p::CORES_M]) {
+                                                  float (&global_sum)[Mma_tile_p::CORES_M],
+                                                  bool const enable_skip_softmax_vote) {
     float const scale = reinterpret_cast<float const&>(scale_bmm1_);
 
     // whether this warpgroup skips the softmax
@@ -347,20 +348,25 @@ struct Softmax_base {
     }
 
     // Skip check: l_new < tau * correction * l_i  (per row, AND across rows).
-    bool skip = may_skip;
+    bool skip = false;
     if constexpr (may_skip) {
-      float const delta_threshold = skip_softmax_threshold;
+      if (enable_skip_softmax_vote) {
+        skip = true;
+        float const delta_threshold = skip_softmax_threshold;
 #pragma unroll
-      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
-        skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
+        for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+          skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
+        }
       }
     }
 
     if constexpr (may_skip) {
+      if (enable_skip_softmax_vote) {
 #ifdef SKIP_SOFTMAX_STAT
-      total_blocks++;
+        total_blocks++;
 #endif
-      skip = named_barrier_and(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
+        skip = named_barrier_and(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
+      }
       if (skip) {
 #ifdef SKIP_SOFTMAX_STAT
         skipped_blocks++;
@@ -734,7 +740,8 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
   // The softmax exp uses FP8 quantization scale (q_scale_s_) for dequant-aware computation.
   template <bool IS_FIRST_COL>
   inline __device__ bool compute_and_update_scale(float (&global_max)[Mma_tile_p::CORES_M],
-                                                  float (&global_sum)[Mma_tile_p::CORES_M]) {
+                                                  float (&global_sum)[Mma_tile_p::CORES_M],
+                                                  bool const enable_skip_softmax_vote) {
     float const scale = reinterpret_cast<float const&>(this->scale_bmm1_);
     float(&local_max_)[Mma_tile_p::CORES_M] = this->local_max_;
     float(&local_sum_)[Mma_tile_p::CORES_M] = this->local_sum_;
@@ -812,20 +819,25 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
     }
 
     // Skip check: l_new < tau * correction * l_i.
-    bool skip = may_skip;
+    bool skip = false;
     if constexpr (may_skip) {
-      float const delta_threshold = this->skip_softmax_threshold;
+      if (enable_skip_softmax_vote) {
+        skip = true;
+        float const delta_threshold = this->skip_softmax_threshold;
 #pragma unroll
-      for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
-        skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
+        for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+          skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
+        }
       }
     }
 
     if constexpr (may_skip) {
+      if (enable_skip_softmax_vote) {
 #ifdef SKIP_SOFTMAX_STAT
-      this->total_blocks++;
+        this->total_blocks++;
 #endif
-      skip = named_barrier_and(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
+        skip = named_barrier_and(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
+      }
       if (skip) {
 #ifdef SKIP_SOFTMAX_STAT
         this->skipped_blocks++;

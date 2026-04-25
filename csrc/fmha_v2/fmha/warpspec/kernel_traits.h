@@ -257,6 +257,9 @@ struct Kernel_traits {
   static constexpr int MMA_SYNC_BARRIER_ID = 0x2;
   // There are 2 warpgroups so 0x3 and 0x4 are used for skip-softmax
   static constexpr int SKIP_SOFTMAX_BARRIER_ID = 0x3;
+  // For short contexts, skip-softmax vote overhead dominates the saved BMM2 work.
+  // Keep those q tiles on the exact full-compute path.
+  static constexpr int SKIP_SOFTMAX_MIN_KV_LEN = 2000;
 
   // How many threads get involved in the dma group.
   enum { NUM_THREADS_IN_DMA_GROUP = DMA_GROUP_TRANSPOSE_V ? 128 : (PAGED_KV_INPUT ? 1 : 32) };

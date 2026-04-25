@@ -256,7 +256,12 @@ struct DMA {
           // skip-softmax skip ratio for the less important early tiles.
           constexpr int TAIL_FIRST_BLOCKS =
               (Kernel_traits::ENABLE_SKIP_SOFTMAX && CAUSAL_MASK && !USE_CUSTOM_MASK) ? 16 : 0;
-          int tail_first_blocks = min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start);
+          int const visible_kv_tokens =
+              min(kv_idx_end * STEP_KV, actual_seqlen) - kv_idx_start * STEP_KV;
+          bool const enable_skip_softmax_vote =
+              visible_kv_tokens >= Kernel_traits::SKIP_SOFTMAX_MIN_KV_LEN;
+          int tail_first_blocks =
+              enable_skip_softmax_vote ? min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start) : 0;
           int tail_start = kv_idx_end - tail_first_blocks;
           bool first_kv_tile = true;
 
@@ -435,7 +440,12 @@ struct DMA {
           // skip-softmax skip ratio for the less important early tiles.
           constexpr int TAIL_FIRST_BLOCKS =
               (Kernel_traits::ENABLE_SKIP_SOFTMAX && CAUSAL_MASK && !USE_CUSTOM_MASK) ? 16 : 0;
-          int tail_first_blocks = min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start);
+          int const visible_kv_tokens =
+              min(kv_idx_end * STEP_KV, actual_kv_seqlen) - kv_idx_start * STEP_KV;
+          bool const enable_skip_softmax_vote =
+              visible_kv_tokens >= Kernel_traits::SKIP_SOFTMAX_MIN_KV_LEN;
+          int tail_first_blocks =
+              enable_skip_softmax_vote ? min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start) : 0;
           int tail_start = kv_idx_end - tail_first_blocks;
           bool first_kv_tile = true;
 

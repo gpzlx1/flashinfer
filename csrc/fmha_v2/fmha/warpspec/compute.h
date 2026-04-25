@@ -178,7 +178,8 @@ struct Compute {
       params, ctile_p, softmax, ctile_o, p_max, p_sum, tidx, actual_kv_seqlen, alibi_head_scale, \
       USE_CUSTOM_MASK ? (head_info.mask_sum_s + q_step_idx * STEP_Q + local_q_tile_offset)       \
                       : (q_step_idx * STEP_Q + head_info.q_tile_offset),                         \
-      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, IS_LAST);
+      kv_step_idx * STEP_KV, sage_scale_row, cbr, cbr_v, mutex_accessor, enable_skip_softmax_vote, \
+      IS_LAST);
 
   ////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -348,13 +349,19 @@ struct Compute {
         float p_max[Mma_tile_p::CORES_M];
         float p_sum[Mma_tile_p::CORES_M];
 
+        int const visible_kv_tokens =
+            min(kv_idx_end * STEP_KV, actual_kv_seqlen) - kv_idx_start * STEP_KV;
+        bool const enable_skip_softmax_vote =
+            visible_kv_tokens >= Kernel_traits::SKIP_SOFTMAX_MIN_KV_LEN;
+
         // Tail-first scanning: process the last TAIL_FIRST_BLOCKS KV tiles first,
         // then the remaining tiles. This establishes a higher global_max / global_sum
         // early from the most important tokens near the causal boundary, making the
         // skip-softmax criterion more aggressive for less important early tiles.
         constexpr int TAIL_FIRST_BLOCKS =
             (Kernel_traits::ENABLE_SKIP_SOFTMAX && SKIP_CAUSAL_MASK_TILES) ? 16 : 0;
-        int tail_first_blocks = min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start);
+        int tail_first_blocks =
+            enable_skip_softmax_vote ? min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start) : 0;
         int tail_start = kv_idx_end - tail_first_blocks;
         int total_kv_tiles = kv_idx_end - kv_idx_start;
         int kv_step_idx;
@@ -431,7 +438,8 @@ struct Compute {
       float (&p_max)[Mma_tile_p::CORES_M], float (&p_sum)[Mma_tile_p::CORES_M], int const tidx,
       int const actual_kv_seqlen, float const alibi_head_scale, int const row_offset,
       int const col_offset, int const sage_scale_row, Circular_buffer_q_reader& cbr,
-      Circular_buffer_kv_reader& cbr_v, OrderedMutexAccessor& mutex, bool complete = false) {
+      Circular_buffer_kv_reader& cbr_v, OrderedMutexAccessor& mutex,
+      bool const enable_skip_softmax_vote, bool complete = false) {
 // load the scales of K/V from global memory
 #define LOAD_SCALES_KV(dst, which, blocks_per_step, block_size)                            \
   if constexpr (block_size > 0) {                                                          \
@@ -524,7 +532,7 @@ struct Compute {
                                              actual_kv_seqlen, row_offset, col_offset);
 
     // Softmax Exp, max/sum, and update scales. If returns false we skip the rest.
-    if (!softmax.compute_and_update_scale<IS_FIRST_COL>(p_max, p_sum)) {
+    if (!softmax.compute_and_update_scale<IS_FIRST_COL>(p_max, p_sum, enable_skip_softmax_vote)) {
       if constexpr (ENABLE_MUTEX && Kernel_traits::ELEMENT_BYTES == 1) {
         // Notify another warpgroup to execute QGMMA.
         mutex.named_bar_arrive();
