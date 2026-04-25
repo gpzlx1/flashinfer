@@ -349,19 +349,21 @@ struct Compute {
         float p_max[Mma_tile_p::CORES_M];
         float p_sum[Mma_tile_p::CORES_M];
 
-        int const visible_kv_tokens =
-            min(kv_idx_end * STEP_KV, actual_kv_seqlen) - kv_idx_start * STEP_KV;
-        bool const enable_skip_softmax_vote =
-            visible_kv_tokens >= Kernel_traits::SKIP_SOFTMAX_MIN_KV_LEN;
-
         // Tail-first scanning: process the last TAIL_FIRST_BLOCKS KV tiles first,
         // then the remaining tiles. This establishes a higher global_max / global_sum
         // early from the most important tokens near the causal boundary, making the
         // skip-softmax criterion more aggressive for less important early tiles.
-        constexpr int TAIL_FIRST_BLOCKS =
-            (Kernel_traits::ENABLE_SKIP_SOFTMAX && SKIP_CAUSAL_MASK_TILES) ? 16 : 0;
-        int tail_first_blocks =
-            enable_skip_softmax_vote ? min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start) : 0;
+        bool enable_skip_softmax_vote = false;
+        int tail_first_blocks = 0;
+        if constexpr (Kernel_traits::ENABLE_SKIP_SOFTMAX && SKIP_CAUSAL_MASK_TILES) {
+          constexpr int TAIL_FIRST_BLOCKS = 16;
+          int const visible_kv_tokens =
+              min(kv_idx_end * STEP_KV, actual_kv_seqlen) - kv_idx_start * STEP_KV;
+          enable_skip_softmax_vote =
+              visible_kv_tokens >= Kernel_traits::SKIP_SOFTMAX_MIN_KV_LEN;
+          tail_first_blocks =
+              enable_skip_softmax_vote ? min(TAIL_FIRST_BLOCKS, kv_idx_end - kv_idx_start) : 0;
+        }
         int tail_start = kv_idx_end - tail_first_blocks;
         int total_kv_tiles = kv_idx_end - kv_idx_start;
         int kv_step_idx;

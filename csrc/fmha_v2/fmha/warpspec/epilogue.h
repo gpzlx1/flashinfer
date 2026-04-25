@@ -347,31 +347,25 @@ struct Softmax_base {
       local_sum_[mi] += __shfl_xor_sync(uint32_t(-1), local_sum_[mi], 2);
     }
 
-    // Skip check: l_new < tau * correction * l_i  (per row, AND across rows).
-    bool skip = false;
     if constexpr (may_skip) {
       if (enable_skip_softmax_vote) {
-        skip = true;
+        // Skip check: l_new < tau * correction * l_i  (per row, AND across rows).
+        bool skip = true;
         float const delta_threshold = skip_softmax_threshold;
 #pragma unroll
         for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
           skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
         }
-      }
-    }
-
-    if constexpr (may_skip) {
-      if (enable_skip_softmax_vote) {
 #ifdef SKIP_SOFTMAX_STAT
         total_blocks++;
 #endif
         skip = named_barrier_and(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
-      }
-      if (skip) {
+        if (skip) {
 #ifdef SKIP_SOFTMAX_STAT
-        skipped_blocks++;
+          skipped_blocks++;
 #endif
-        return false;
+          return false;
+        }
       }
     }
 
@@ -818,31 +812,25 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       local_sum_[mi] += __shfl_xor_sync(uint32_t(-1), local_sum_[mi], 2);
     }
 
-    // Skip check: l_new < tau * correction * l_i.
-    bool skip = false;
     if constexpr (may_skip) {
       if (enable_skip_softmax_vote) {
-        skip = true;
+        // Skip check: l_new < tau * correction * l_i.
+        bool skip = true;
         float const delta_threshold = this->skip_softmax_threshold;
 #pragma unroll
         for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
           skip &= (local_sum_[mi] < delta_threshold * correction_[mi] * global_sum[mi]);
         }
-      }
-    }
-
-    if constexpr (may_skip) {
-      if (enable_skip_softmax_vote) {
 #ifdef SKIP_SOFTMAX_STAT
         this->total_blocks++;
 #endif
         skip = named_barrier_and(Base::SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
-      }
-      if (skip) {
+        if (skip) {
 #ifdef SKIP_SOFTMAX_STAT
-        this->skipped_blocks++;
+          this->skipped_blocks++;
 #endif
-        return false;
+          return false;
+        }
       }
     }
 
