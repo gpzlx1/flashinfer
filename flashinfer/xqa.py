@@ -31,6 +31,9 @@ from .utils import (
 )
 
 
+_SKIP_SOFTMAX_MIN_USEFUL_THRESHOLD = 5.0e-4
+
+
 @functools.cache
 def get_xqa_module(
     input_dtype: torch.dtype,
@@ -305,7 +308,7 @@ def xqa(
         if v_sf_cache is not None:
             v_sf_cache = v_sf_cache.transpose(-3, -2)
     sm_major = get_compute_capability(torch.device(device="cuda"))[0]
-    skip_softmax = skip_softmax_threshold_scale_factor > 0.0
+    skip_softmax = skip_softmax_threshold_scale_factor >= _SKIP_SOFTMAX_MIN_USEFUL_THRESHOLD
     if sm_major == 9 and k_cache.dtype == torch.float8_e4m3fn:
         run_sm90_fp8_mha = True
     else:

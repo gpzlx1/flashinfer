@@ -367,6 +367,9 @@ struct alignas(128) SharedMem {
   // xFwdBarriers+ctaRowMaxBwdBarriers for 3. Cannot reuse warpRowMax because a gemm1 warp is not
   // sure whether other gemm1 warps have finished using it, unless we want to pay extra sync.
   SMemWarpRowMax ctaRowMax[ctaShapeInWarps.y][ctaShapeInWarps.x];
+#if SKIP_SOFTMAX_ATTN
+  SMemWarpRowMax ctaRowSum[ctaShapeInWarps.y][ctaShapeInWarps.x];
+#endif
 #elif CTA_ROW_MAX_BACKWARD_METHOD == 4
   SMemWarpRowMax
       ctaRowMax[ctaShapeInWarps.y];  // just a hint, no strict protection required if you don't care
@@ -553,15 +556,37 @@ __device__ inline QuadRegRowMax computeWarpTileRowMax(Warp const& warp, QuadRegR
 }
 
 #if SKIP_SOFTMAX_ATTN
-__device__ inline bool shouldSkipSoftmaxTile(QuadRegRowMax const& tileRowMax,
-                                             QuadRegRowMax const& globalRowMax,
-                                             float const logSkipSoftmaxThreshold) {
+__device__ inline bool shouldSkipSoftmaxTileMaxGate(QuadRegRowMax const& tileRowMax,
+                                                    QuadRegRowMax const& globalRowMax,
+                                                    QuadRegRowMax const& globalRowSum,
+                                                    float const skipSoftmaxThreshold) {
+  constexpr float effectiveTokens = static_cast<float>(cacheVTileSeqLen) * 0.25f;
   bool shouldSkip = true;
   uint32_t const rowBeg = 4 * (laneId() / 4);
 #pragma unroll
   for (uint32_t i = 0; i < QuadRegRowMax::size; i++) {
     if (i < nbValidRows && rowBeg <= i && i < rowBeg + 4) {
-      shouldSkip &= tileRowMax[i] - globalRowMax[i] < logSkipSoftmaxThreshold;
+      float const rowMax = fmaxf(tileRowMax[i], globalRowMax[i]);
+      float const localSumEstimate = effectiveTokens * expf(tileRowMax[i] - rowMax);
+      float const rescaledGlobalSum = globalRowSum[i] * expf(globalRowMax[i] - rowMax);
+      shouldSkip &= localSumEstimate < skipSoftmaxThreshold * rescaledGlobalSum;
+    }
+  }
+  return __all_sync(~0U, shouldSkip);
+}
+
+__device__ inline bool shouldSkipSoftmaxTileExact(QuadRegRowMax const& tileRowSum,
+                                                  QuadRegRowMax const& rowMax,
+                                                  QuadRegRowMax const& globalRowMax,
+                                                  QuadRegRowMax const& globalRowSum,
+                                                  float const skipSoftmaxThreshold) {
+  bool shouldSkip = true;
+  uint32_t const rowBeg = 4 * (laneId() / 4);
+#pragma unroll
+  for (uint32_t i = 0; i < QuadRegRowMax::size; i++) {
+    if (i < nbValidRows && rowBeg <= i && i < rowBeg + 4) {
+      float const rescaledGlobalSum = globalRowSum[i] * expf(globalRowMax[i] - rowMax[i]);
+      shouldSkip &= tileRowSum[i] < skipSoftmaxThreshold * rescaledGlobalSum;
     }
   }
   return __all_sync(~0U, shouldSkip);
@@ -1678,6 +1703,14 @@ CUBIN_EXPORT __global__
   if (ctaThrdId < sizeof(smem.ctaRowMax) / sizeof(float)) {
     reinterpret_cast<float*>(&smem.ctaRowMax[0])[ctaThrdId] = safeInitRowMax;
   }
+#if SKIP_SOFTMAX_ATTN &&                                                            \
+    (CTA_ROW_MAX_BACKWARD_METHOD == 1 || CTA_ROW_MAX_BACKWARD_METHOD == 2 ||        \
+     CTA_ROW_MAX_BACKWARD_METHOD == 3)
+  static_assert(ctaSize >= sizeof(smem.ctaRowSum) / sizeof(float));
+  if (ctaThrdId < sizeof(smem.ctaRowSum) / sizeof(float)) {
+    reinterpret_cast<float*>(&smem.ctaRowSum[0])[ctaThrdId] = 0.0f;
+  }
+#endif
 #endif
 #if GRP_LOAD_V
   static_assert(ctaSize >= gemm1NbWarpGrps * nbVBuffers);
@@ -1765,11 +1798,13 @@ CUBIN_EXPORT __global__
 
   uint32_t const cacheSeqLen = getCacheSeqLen<usePagedKVCache>(cacheList, idxReq);
 #if SKIP_SOFTMAX_ATTN
-  bool const disableSkipForShortSeq = (cacheSeqLen < skipSoftmaxThresholdScaleFactor);
+  // Keep decode aligned with FMHA-v2 prefill: the user-facing epsilon is the l-fraction
+  // threshold directly, not a scale factor divided by sequence length.
+  constexpr float kSkipSoftmaxMinUsefulThreshold = 5.0e-4f;
+  bool const disableSkipForSmallThreshold =
+      (skipSoftmaxThresholdScaleFactor < kSkipSoftmaxMinUsefulThreshold);
   float const skipSoftmaxThreshold =
-      disableSkipForShortSeq ? 0.0f : skipSoftmaxThresholdScaleFactor / cacheSeqLen;
-  float const logSkipSoftmaxThreshold =
-      disableSkipForShortSeq ? safeInitRowMax : logf(skipSoftmaxThreshold);
+      disableSkipForSmallThreshold ? 0.0f : skipSoftmaxThresholdScaleFactor;
 #endif
 #if SLIDING_WINDOW
   bool const rtIsReallySliding = (cacheSeqLen > slidingWinSize);
@@ -2041,21 +2076,41 @@ CUBIN_EXPORT __global__
 #if CTA_ROW_MAX_BACKWARD_METHOD == 0
       QuadRegRowMax initRowMaxQuad;
       initRowMaxQuad.fill(safeInitRowMax);
+#if SKIP_SOFTMAX_ATTN
+      QuadRegRowMax initRowSumQuad;
+      initRowSumQuad.fill(0.0f);
+#endif
 #elif CTA_ROW_MAX_BACKWARD_METHOD == 1
       // load hint
       xBar.consumed.wait_parity(getAndFlip(xBarConsumedParityNext));
       QuadRegRowMax initRowMaxQuad =
           smem.ctaRowMax[warpIdx.y][warpIdx.x].loadToRegForQuad<false>(warp);
+#if SKIP_SOFTMAX_ATTN
+      QuadRegRowMax initRowSumQuad =
+          smem.ctaRowSum[warpIdx.y][warpIdx.x].loadToRegForQuad<false>(warp);
+#endif
 #elif CTA_ROW_MAX_BACKWARD_METHOD == 2
       QuadRegRowMax initRowMaxQuad = replicateForQuad(warp, initRowMax);
+#if SKIP_SOFTMAX_ATTN
+      QuadRegRowMax initRowSumQuad;
+      initRowSumQuad.fill(0.0f);
+#endif
 #elif CTA_ROW_MAX_BACKWARD_METHOD == 3
       // load hint
       smem.ctaRowMaxBwdBarriers[warpIdx.y][warpIdx.x].wait_parity(xBarConsumedParityNext);
       QuadRegRowMax initRowMaxQuad =
           smem.ctaRowMax[warpIdx.y][warpIdx.x].loadToRegForQuad<false>(warp);
+#if SKIP_SOFTMAX_ATTN
+      QuadRegRowMax initRowSumQuad =
+          smem.ctaRowSum[warpIdx.y][warpIdx.x].loadToRegForQuad<false>(warp);
+#endif
 #elif CTA_ROW_MAX_BACKWARD_METHOD == 4
       // load hint
       QuadRegRowMax initRowMaxQuad = smem.ctaRowMax[warpIdx.y].loadToRegForQuad<true>(warp);
+#if SKIP_SOFTMAX_ATTN
+      QuadRegRowMax initRowSumQuad;
+      initRowSumQuad.fill(0.0f);
+#endif
 #endif
       // masking
       uint32_t const warpTileTokenBeg = ctaTile.x * seqIter + warpTile.x * warpIdx.x;
@@ -2084,19 +2139,19 @@ CUBIN_EXPORT __global__
 #endif
 
 #if SKIP_SOFTMAX_ATTN
-      bool const maybeSkipSoftmaxAttn = !disableSkipForShortSeq && seqIter != seqIterInit;
+      bool const maybeSkipSoftmaxAttn = !disableSkipForSmallThreshold && seqIter != seqIterInit;
       bool shouldSkipSoftmaxAttn = false;
       if (maybeSkipSoftmaxAttn) {
         QuadRegRowMax initTileRowMax;
         initTileRowMax.fill(safeInitRowMax);
         QuadRegRowMax const tileRowMax = computeWarpTileRowMax(warp, initTileRowMax, acc);
-        shouldSkipSoftmaxAttn =
-            shouldSkipSoftmaxTile(tileRowMax, initRowMaxQuad, logSkipSoftmaxThreshold);
-      }
-      if (laneId() == 0) {
-        smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = shouldSkipSoftmaxAttn ? 1U : 0U;
+        shouldSkipSoftmaxAttn = shouldSkipSoftmaxTileMaxGate(
+            tileRowMax, initRowMaxQuad, initRowSumQuad, skipSoftmaxThreshold);
       }
       if (shouldSkipSoftmaxAttn) {
+        if (laneId() == 0) {
+          smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = 1U;
+        }
         unused(xBar.produced.arrive());
         continue;
       }
@@ -2108,6 +2163,22 @@ CUBIN_EXPORT __global__
       // store result and max to shared memory.
       GemmOutRegTile const fp16Acc = toFp16(acc);
       QuadRegRowMax const regRowSum = computeRowSum(warp, fp16Acc);
+#if SKIP_SOFTMAX_ATTN
+      if (maybeSkipSoftmaxAttn) {
+        shouldSkipSoftmaxAttn = shouldSkipSoftmaxTileExact(regRowSum, regRowMax, initRowMaxQuad,
+                                                           initRowSumQuad, skipSoftmaxThreshold);
+      }
+      if (shouldSkipSoftmaxAttn) {
+        if (laneId() == 0) {
+          smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = 1U;
+        }
+        unused(xBar.produced.arrive());
+        continue;
+      }
+      if (laneId() == 0) {
+        smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = 0U;
+      }
+#endif
 #if CTA_ROW_MAX_BACKWARD_METHOD != 1
       xBar.consumed.wait_parity(getAndFlip(xBarConsumedParityNext));
 #if CTA_ROW_MAX_BACKWARD_METHOD == 2
@@ -2545,6 +2616,12 @@ CUBIN_EXPORT __global__
                 }
               }
               globalRowSum = globalRowSum + xTileRowSum;
+#if CTA_ROW_MAX_BACKWARD_METHOD == 1 || CTA_ROW_MAX_BACKWARD_METHOD == 2 || \
+    CTA_ROW_MAX_BACKWARD_METHOD == 3
+              if (idxXTile == warpIdx.x) {
+                smem.ctaRowSum[warpIdx.y][warpIdx.x].storeFromReg<false>(warp, globalRowSum);
+              }
+#endif
 
               syncJustLoadedVTile(loadedVBuf[batchIdx], vBarParity);
               auto const& smemVTile = getSmemVTile(loadedVBuf[batchIdx]);
