@@ -76,6 +76,10 @@ struct Softmax_base {
   // There are 2 warpgroups so 0x3 and 0x4 are used
   enum { SKIP_SOFTMAX_BARRIER = Kernel_traits::SKIP_SOFTMAX_BARRIER_ID };
 
+  static constexpr float kSkipSoftmaxMaxGateMinThreshold = 0.0f;
+  static constexpr float kSkipSoftmaxMaxGateEffectiveTokens = static_cast<float>(STEP_KV) * 0.25f;
+  static constexpr bool kSkipSoftmaxUseExactVoteAfterMaxGate = true;
+
   // Ctor.
   template <typename Params>
   inline __device__ Softmax_base(Params params, int tidx)
@@ -99,6 +103,41 @@ struct Softmax_base {
     if (CAUSAL_MASK) {
       quad_row_ = warp * 16 + lane / 4;
     }
+  }
+
+  inline __device__ bool try_skip_with_max_gate(float const (&m_new)[Mma_tile_p::CORES_M],
+                                                float const (&global_sum)[Mma_tile_p::CORES_M],
+                                                float scale, float q_scale = 1.0f) {
+    if (skip_softmax_threshold < kSkipSoftmaxMaxGateMinThreshold) {
+      return false;
+    }
+
+    bool skip = true;
+    float const delta_threshold = skip_softmax_threshold;
+#pragma unroll
+    for (int mi = 0; mi < Mma_tile_p::CORES_M; mi++) {
+      float const local_delta = local_max_[mi] - m_new[mi];
+      float local_delta_exp;
+      if (local_delta == 0.0f) {
+        local_delta_exp = 1.0f;
+      } else if constexpr (!EXP2F_OPTIMIZATION) {
+        local_delta_exp = expf(local_delta);
+      } else {
+        local_delta_exp = exp2f(local_delta * scale);
+      }
+      float const l_new_estimate =
+          kSkipSoftmaxMaxGateEffectiveTokens * q_scale * local_delta_exp;
+      skip &= (l_new_estimate < delta_threshold * correction_[mi] * global_sum[mi]);
+    }
+    skip = named_barrier_and(SKIP_SOFTMAX_BARRIER + threadIdx.x / 128, 128, skip);
+    if (skip) {
+#ifdef SKIP_SOFTMAX_STAT
+      total_blocks++;
+      skipped_blocks++;
+#endif
+      return true;
+    }
+    return false;
   }
 
   // Compute the sliding window or chunk start.
@@ -310,6 +349,14 @@ struct Softmax_base {
       }
     }
 
+    if constexpr (may_skip) {
+      // For enabled skip thresholds, many far-history tiles are negligible. Use a max-only
+      // estimator to skip obvious low-mass tiles before paying full exp/sum cost.
+      if (try_skip_with_max_gate(m_new, global_sum, scale)) {
+        return false;
+      }
+    }
+
 // Softmax Exp (in-place into elt_).
 #pragma unroll
     for (int ni = 0; ni < Mma_tile_p::CORES_N; ni++) {
@@ -347,7 +394,7 @@ struct Softmax_base {
       local_sum_[mi] += __shfl_xor_sync(uint32_t(-1), local_sum_[mi], 2);
     }
 
-    if constexpr (may_skip) {
+    if constexpr (may_skip && kSkipSoftmaxUseExactVoteAfterMaxGate) {
       // Skip check: l_new < tau * correction * l_i  (per row, AND across rows).
       bool skip = true;
       float const delta_threshold = skip_softmax_threshold;
@@ -774,6 +821,14 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       }
     }
 
+    if constexpr (may_skip) {
+      // For enabled skip thresholds, many far-history tiles are negligible. Use a max-only
+      // estimator to skip obvious low-mass tiles before paying full exp/sum cost.
+      if (this->try_skip_with_max_gate(m_new, global_sum, scale, q_scale_s_)) {
+        return false;
+      }
+    }
+
 // Softmax Exp (in-place into elt_).
 #pragma unroll
     for (int ni = 0; ni < Mma_tile_p::CORES_N; ni++) {
@@ -810,7 +865,7 @@ struct Softmax<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       local_sum_[mi] += __shfl_xor_sync(uint32_t(-1), local_sum_[mi], 2);
     }
 
-    if constexpr (may_skip) {
+    if constexpr (may_skip && Base::kSkipSoftmaxUseExactVoteAfterMaxGate) {
       // Skip check: l_new < tau * correction * l_i.
       bool skip = true;
       float const delta_threshold = this->skip_softmax_threshold;

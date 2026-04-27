@@ -9,6 +9,13 @@ import triton.language as tl
 blasst_stats = {"total_blocks": 0, "computed_blocks": 0,
                 "skipped_blocks": 0, "skip_ratio": 0.0}
 
+CXX_SKIP_SOFTMAX_MIN_USEFUL_THRESHOLD = 5.0e-4
+CXX_SKIP_SOFTMAX_MIN_KV_LEN = 2048
+CXX_TAIL_FIRST_BLOCKS = 16
+CXX_MAX_GATE_MIN_EPS = 0.0
+CXX_MAX_GATE_EFFECTIVE_TOKEN_FRACTION = 0.25
+CXX_USE_EXACT_VOTE_AFTER_MAX_GATE = True
+
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     seqlen, num_key_value_heads, head_dim = hidden_states.shape
@@ -24,18 +31,23 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
 #  PyTorch reference — Adaptive BLASST v4 (strict attention-mass)
 # ═══════════════════════════════════════════════════════════════
 
-def tiled_attention_v4(q, k, v, tile_size_q=128, tile_size_kv=128, eps=None,
-                       init_b=0, local_b=0):
-    """PyTorch reference: tiled attention with strict attention-mass skip.
+def tiled_attention_v4(q, k, v, tile_size_q=64, tile_size_kv=128, eps=None,
+                       init_b=0, local_b=0, causal=True):
+    """PyTorch reference matching the current C++ prefill skip-softmax path.
 
-    Skip criterion: sum(exp(S_ij - m_tilde)) * exp(m_tilde - m_i) / l_i < eps
-    Equivalently in log domain:
-        log(l_block) + m_tilde - m_i - log(l_i) < ln(eps)
-    where l_block = sum(exp(S_ij - m_tilde)).
+    C++ semantics:
+      * eps < 5e-4 runs the exact kernel path.
+      * skip voting is only enabled for causal tiles with >= 2048 visible KV tokens.
+      * scan order is fixed tail-first: last 16 visible KV tiles first, then older
+        tiles from the beginning.
+      * all tail-first warmup tiles are computed exactly; only older tiles vote.
+      * skip-voting older tiles first use a max-only early skip estimator
+        with an effective 1/4 tile mass before the exact l-fraction check.
+      * vote criterion is the exact l-fraction check used by the CUDA kernel:
+            l_new < eps * correction * l_i
+        where l_new = sum(exp(S - m_new)) and correction = exp(m_i - m_new).
 
-    Unlike v3 which uses the loose bound B_kv * exp(m_tilde), v4 computes the
-    exact softmax denominator l_block per block, giving a strictly tighter
-    criterion (l_block <= B_kv always).
+    init_b/local_b are kept for compatibility with older scripts and are ignored.
     """
     bsz, num_q_heads, q_len, d = q.shape
     _, num_k_heads, kv_len, _ = k.shape
@@ -49,7 +61,11 @@ def tiled_attention_v4(q, k, v, tile_size_q=128, tile_size_kv=128, eps=None,
     T_r = math.ceil(q_len / tile_size_q)
     T_c = math.ceil(kv_len / tile_size_kv)
 
-    use_blasst = eps is not None
+    use_blasst = (
+        eps is not None
+        and eps >= CXX_SKIP_SOFTMAX_MIN_USEFUL_THRESHOLD
+        and causal
+    )
 
     B = bsz * num_q_heads
     q_f32 = q.float().reshape(B, q_len, d) * scale
@@ -58,12 +74,16 @@ def tiled_attention_v4(q, k, v, tile_size_q=128, tile_size_kv=128, eps=None,
 
     O = torch.zeros_like(q_f32)
 
-    def compute_block(Q_i, j, m_i, l_i, O_i):
+    def compute_block(Q_i, j, m_i, l_i, O_i, row_start):
         c_s = j * tile_size_kv
         c_e = min(c_s + tile_size_kv, kv_len)
         K_j = k_f32[:, c_s:c_e, :]
         V_j = v_f32[:, c_s:c_e, :]
         S_ij = torch.bmm(Q_i, K_j.transpose(-1, -2))
+        if causal:
+            q_pos = torch.arange(row_start, row_start + Q_i.shape[1], device=q.device)
+            kv_pos = torch.arange(c_s, c_e, device=q.device)
+            S_ij = S_ij.masked_fill(q_pos[None, :, None] < kv_pos[None, None, :], -torch.inf)
         m_tilde = S_ij.max(dim=-1, keepdim=True).values
         m_new = torch.max(m_i, m_tilde)
         P_tilde = torch.exp(S_ij - m_new)
@@ -82,34 +102,57 @@ def tiled_attention_v4(q, k, v, tile_size_q=128, tile_size_kv=128, eps=None,
         l_i = torch.zeros((B, r_e - r_s, 1), device=q.device)
         O_i = torch.zeros((B, r_e - r_s, d), device=q.device)
 
+        if causal:
+            T_c_eff = min((r_e - 1) // tile_size_kv + 1, T_c)
+        else:
+            T_c_eff = T_c
+
+        visible_kv_tokens = min(T_c_eff * tile_size_kv, kv_len)
+        enable_skip_vote = use_blasst and visible_kv_tokens >= CXX_SKIP_SOFTMAX_MIN_KV_LEN
+        tail_first_blocks = min(CXX_TAIL_FIRST_BLOCKS, T_c_eff) if enable_skip_vote else 0
+        tail_start = T_c_eff - tail_first_blocks
+        block_order = list(range(tail_start, T_c_eff)) + list(range(0, tail_start))
+
         if use_blasst:
-            current_kv_block = (r_e - 1) // tile_size_kv
-            local_start = max(0, current_kv_block - local_b + 1)
-            local_end = current_kv_block + 1
-
-            I = min(init_b, T_c)
-            L_start = max(I, min(local_start, T_c))
-            L_end = max(L_start, min(local_end, T_c))
-
-            block_order = (list(range(I))
-                         + list(range(L_start, L_end))
-                         + list(range(I, L_start))
-                         + list(range(L_end, T_c)))
-            for j in block_order:
+            for li, j in enumerate(block_order):
                 c_s = j * tile_size_kv
                 c_e = min(c_s + tile_size_kv, kv_len)
                 K_j = k_f32[:, c_s:c_e, :]
                 V_j = v_f32[:, c_s:c_e, :]
 
                 S_ij = torch.bmm(Q_i, K_j.transpose(-1, -2))
+                if causal:
+                    q_pos = torch.arange(r_s, r_e, device=q.device)
+                    kv_pos = torch.arange(c_s, c_e, device=q.device)
+                    S_ij = S_ij.masked_fill(q_pos[None, :, None] < kv_pos[None, None, :], -torch.inf)
                 m_tilde = S_ij.max(dim=-1, keepdim=True).values
 
                 m_new = torch.max(m_i, m_tilde)
                 correction = torch.exp(m_i - m_new)
+
+                enable_tile_skip_vote = enable_skip_vote and li >= tail_first_blocks
+                early_skip_mask = torch.zeros((B,), dtype=torch.bool, device=q.device)
+                if enable_tile_skip_vote and eps >= CXX_MAX_GATE_MIN_EPS:
+                    l_new_estimate = (
+                        tile_size_kv
+                        * CXX_MAX_GATE_EFFECTIVE_TOKEN_FRACTION
+                        * torch.exp(m_tilde - m_new)
+                    )
+                    early_skip_mask = (
+                        l_new_estimate < eps * correction * l_i
+                    ).all(dim=1).squeeze(-1)
+                    if early_skip_mask.sum().item() == B:
+                        continue
+
                 P = torch.exp(S_ij - m_new)
                 l_new = P.sum(dim=-1, keepdim=True)
 
-                skip_mask = (l_new < eps * correction * l_i).all(dim=1).squeeze(-1)
+                if enable_tile_skip_vote and CXX_USE_EXACT_VOTE_AFTER_MAX_GATE:
+                    skip_mask = early_skip_mask | (
+                        l_new < eps * correction * l_i
+                    ).all(dim=1).squeeze(-1)
+                else:
+                    skip_mask = torch.zeros((B,), dtype=torch.bool, device=q.device)
                 if skip_mask.sum().item() == B:
                     continue
 
@@ -120,8 +163,8 @@ def tiled_attention_v4(q, k, v, tile_size_q=128, tile_size_kv=128, eps=None,
                 O_i = torch.where(update, new_O, O_i)
                 m_i = torch.where(update, m_new, m_i)
         else:
-            for j in range(T_c):
-                m_i, l_i, O_i = compute_block(Q_i, j, m_i, l_i, O_i)
+            for j in range(T_c_eff):
+                m_i, l_i, O_i = compute_block(Q_i, j, m_i, l_i, O_i, r_s)
 
         O_i = O_i / l_i
         O[:, r_s:r_e, :] = O_i
@@ -130,7 +173,7 @@ def tiled_attention_v4(q, k, v, tile_size_q=128, tile_size_kv=128, eps=None,
 
 
 # ═══════════════════════════════════════════════════════════════
-#  Triton kernel — Adaptive BLASST v4 (strict attention-mass)
+#  Triton kernel — C++-equivalent prefill skip-softmax reference
 # ═══════════════════════════════════════════════════════════════
 
 @triton.jit
@@ -146,14 +189,19 @@ def _tiled_attention_fwd_v4(
     num_q_heads: tl.constexpr,
     num_k_heads: tl.constexpr,
     T_c,
-    init_b,
-    local_b,
+    init_b,      # kept for old callers; ignored by the C++-equivalent path
+    local_b,     # kept for old callers; ignored by the C++-equivalent path
     BLOCK_Q: tl.constexpr,
     BLOCK_KV: tl.constexpr,
     BLOCK_D: tl.constexpr,
     USE_BLASST: tl.constexpr,
     CAUSAL: tl.constexpr,
     SCALE: tl.constexpr,
+    TAIL_FIRST_BLOCKS: tl.constexpr,
+    MIN_KV_LEN_FOR_SKIP: tl.constexpr,
+    MAX_GATE_MIN_EPS: tl.constexpr,
+    MAX_GATE_EFFECTIVE_TOKEN_FRACTION: tl.constexpr,
+    USE_EXACT_VOTE_AFTER_MAX_GATE: tl.constexpr,
 ):
     pid_q = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -181,25 +229,30 @@ def _tiled_attention_fwd_v4(
         T_c_eff = T_c
 
     if USE_BLASST:
-        q_end_pos = tl.minimum(q_start + BLOCK_Q, q_len)
-        current_kv_block = (q_end_pos - 1) // BLOCK_KV
-        local_start = tl.maximum(current_kv_block - local_b + 1, 0)
-        local_end = current_kv_block + 1
-
-        I = tl.minimum(init_b, T_c_eff)
-        L_start = tl.maximum(I, tl.minimum(local_start, T_c_eff))
-        L_end = tl.maximum(L_start, tl.minimum(local_end, T_c_eff))
-        L = L_end - L_start
-        chunk1_size = L_start - I
+        # Match C++:
+        #   - only causal, sufficiently long visible spans enable skip votes
+        #   - scan the last fixed tail first, then older blocks
+        #   - tail-first warmup blocks are always exact; only older blocks vote
+        visible_kv_tokens = tl.minimum(T_c_eff * BLOCK_KV, kv_len)
+        if CAUSAL:
+            enable_skip_vote = visible_kv_tokens >= MIN_KV_LEN_FOR_SKIP
+        else:
+            enable_skip_vote = False
+        tail_first_blocks = tl.where(
+            enable_skip_vote,
+            tl.minimum(TAIL_FIRST_BLOCKS, T_c_eff),
+            0,
+        )
+        tail_start = T_c_eff - tail_first_blocks
 
         for j in range(T_c_eff):
-            total_blocks += 1
             j_t = tl.full([], j, dtype=tl.int32)
-            kv_idx = tl.where(j_t < I, j_t,
-                     tl.where(j_t < I + L, L_start + (j_t - I),
-                     tl.where(j_t < I + L + chunk1_size,
-                              I + (j_t - I - L),
-                              L_end + (j_t - I - L - chunk1_size))))
+            kv_idx = tl.where(
+                j_t < tail_first_blocks,
+                tail_start + j_t,
+                j_t - tail_first_blocks,
+            )
+            enable_tile_skip_vote = enable_skip_vote & (j_t >= tail_first_blocks)
             kv_start = kv_idx * BLOCK_KV
             offs_kv = kv_start + tl.arange(0, BLOCK_KV)
 
@@ -214,22 +267,45 @@ def _tiled_attention_fwd_v4(
             m_tilde = tl.max(S_ij, axis=1)
             m_new = tl.maximum(m_i, m_tilde)
             correction = tl.exp(m_i - m_new)
-            P = tl.exp(S_ij - m_new[:, None])
-            l_new = tl.sum(P, axis=1)
 
-            check = l_new - EPS * correction * l_i
-            check = tl.where(offs_q < q_len, check, float("-inf"))
-            do_compute = tl.max(check) >= 0.0
+            estimate = (
+                BLOCK_KV
+                * MAX_GATE_EFFECTIVE_TOKEN_FRACTION
+                * tl.exp(m_tilde - m_new)
+            )
+            early_check = estimate - EPS * correction * l_i
+            early_check = tl.where(offs_q < q_len, early_check, float("-inf"))
+            early_skip = (
+                enable_tile_skip_vote
+                & (EPS >= MAX_GATE_MIN_EPS)
+                & (tl.max(early_check) < 0.0)
+            )
 
-            if do_compute:
-                computed_blocks += 1
-                l_i = correction * l_i + l_new
-                v_ptrs = V + pid_b * stride_vb + kv_h * stride_vh + offs_kv[:, None] * stride_vs + offs_d[None, :] * stride_vd
-                v_block = tl.load(v_ptrs, mask=offs_kv[:, None] < kv_len, other=0.0)
-                O_i = correction[:, None] * O_i + tl.dot(P.to(v_block.dtype), v_block)
-                m_i = m_new
-            else:
+            if early_skip:
+                total_blocks += 1
                 skipped_blocks += 1
+            else:
+                P = tl.exp(S_ij - m_new[:, None])
+                l_new = tl.sum(P, axis=1)
+
+                if USE_EXACT_VOTE_AFTER_MAX_GATE:
+                    check = l_new - EPS * correction * l_i
+                    check = tl.where(offs_q < q_len, check, float("-inf"))
+                    do_compute = (tl.max(check) >= 0.0) | (~enable_tile_skip_vote)
+                else:
+                    do_compute = True
+
+                if do_compute:
+                    total_blocks += tl.where(enable_tile_skip_vote, 1, 0)
+                    computed_blocks += tl.where(enable_tile_skip_vote, 1, 0)
+                    l_i = correction * l_i + l_new
+                    v_ptrs = V + pid_b * stride_vb + kv_h * stride_vh + offs_kv[:, None] * stride_vs + offs_d[None, :] * stride_vd
+                    v_block = tl.load(v_ptrs, mask=offs_kv[:, None] < kv_len, other=0.0)
+                    O_i = correction[:, None] * O_i + tl.dot(P.to(v_block.dtype), v_block)
+                    m_i = m_new
+                else:
+                    total_blocks += 1
+                    skipped_blocks += 1
     else:
         for j in range(T_c_eff):
             kv_start = j * BLOCK_KV
@@ -296,22 +372,28 @@ def _summarize_stats(total_blk, comp_blk, skip_blk):
         "skip_ratio": (skipped / total) if total > 0 else 0.0,
     }
 
-def tiled_attention_triton(q, k, v, tile_size_q=128, tile_size_kv=128,
+def tiled_attention_triton(q, k, v, tile_size_q=64, tile_size_kv=128,
                            eps=None, init_b=0, local_b=0, causal=False):
     """
-    Triton v4: tiled FlashAttention with strict attention-mass skip.
+    Triton reference for the current C++ prefill skip-softmax implementation.
 
-    Skip criterion (per block):
-        l_block * exp(m_tilde - m_i) / l_i < eps
-    where l_block = sum(exp(S_ij - m_tilde)) is the exact softmax denominator
-    within the block (replaces the loose B_kv upper bound used in v3).
+    The skip path is intentionally narrower than the old BLASST v4 reference:
+    it follows the C++ warp-specialized prefill kernel's algorithmic choices.
 
-    Equivalently in log domain:
-        log(l_block) + m_tilde - m_i - log(l_i) < ln(eps)
+    C++-equivalent behavior:
+        * eps is a dimensionless l-fraction threshold.
+        * eps < 5e-4 disables skip-softmax and runs exact attention.
+        * skip votes are enabled only for causal tiles whose visible KV span is
+          at least 2000 tokens.
+        * the scan order is last 16 visible KV tiles first, then older tiles.
+        * those tail-first warmup tiles are always computed exactly.
+        * skip-voting older tiles first use a max-only early skip estimator
+          with an effective 1/4 tile mass.
+        * older tiles skip iff all valid rows satisfy:
+              l_new < eps * correction * l_i
+          with l_new = sum(exp(S - m_new)).
 
-    Advantage over v3: l_block <= B_kv always, so the criterion is strictly
-    tighter, allowing more blocks to be skipped. The trade-off is computing
-    exp(S_ij) + sum before the skip check, but this is reused when not skipping.
+    init_b/local_b are ignored and kept only for old callers.
 
     Args:
         q: (bsz, num_q_heads, q_len, head_dim)
@@ -320,8 +402,7 @@ def tiled_attention_triton(q, k, v, tile_size_q=128, tile_size_kv=128,
         eps: adaptive skip threshold (None -> exact FlashAttention).
              Semantics: skip blocks contributing < eps fraction of attention mass.
              Typical values: 0.001 to 0.05.
-        init_b / local_b: block ordering params (processed first for warm-up,
-             but not forced — all blocks go through adaptive skip criterion)
+        init_b / local_b: ignored compatibility arguments.
         causal: if True, apply causal mask
     Returns:
         O: (bsz, num_q_heads, q_len, head_dim)
@@ -346,7 +427,11 @@ def tiled_attention_triton(q, k, v, tile_size_q=128, tile_size_kv=128,
     O = O.transpose(1, 2)
 
     T_c = math.ceil(kv_len / tile_size_kv)
-    use_blasst = eps is not None
+    use_blasst = (
+        eps is not None
+        and eps >= CXX_SKIP_SOFTMAX_MIN_USEFUL_THRESHOLD
+        and causal
+    )
 
     eps_val = eps if use_blasst else 0.0
 
@@ -374,6 +459,11 @@ def tiled_attention_triton(q, k, v, tile_size_q=128, tile_size_kv=128,
         USE_BLASST=use_blasst,
         CAUSAL=causal,
         SCALE=scale,
+        TAIL_FIRST_BLOCKS=CXX_TAIL_FIRST_BLOCKS,
+        MIN_KV_LEN_FOR_SKIP=CXX_SKIP_SOFTMAX_MIN_KV_LEN,
+        MAX_GATE_MIN_EPS=CXX_MAX_GATE_MIN_EPS,
+        MAX_GATE_EFFECTIVE_TOKEN_FRACTION=CXX_MAX_GATE_EFFECTIVE_TOKEN_FRACTION,
+        USE_EXACT_VOTE_AFTER_MAX_GATE=CXX_USE_EXACT_VOTE_AFTER_MAX_GATE,
         num_warps=4,
         num_stages=3,
     )

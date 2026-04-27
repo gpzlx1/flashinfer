@@ -396,16 +396,24 @@ struct Compute {
           }
           ctile_o.increment_gmma_desc_group();
 
-          bool const apply_mask =
-              kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start;
           bool const enable_tile_skip_vote = enable_skip_softmax_vote && li >= tail_first_blocks;
           if (enable_tile_skip_vote) {
-            if (apply_mask) {
-              COMPUTE_SINGLE_TILE(false, true, true, li == total_kv_tiles - 1);
-            } else {
+            if constexpr (!ALWAYS_APPLY_MASK && !SLIDING_OR_CHUNKED_ATTENTION) {
+              // Older causal tiles eligible for skip votes are strictly before the causal boundary.
+              // Avoid the masked/alibi path in the hot skip-vote loop.
               COMPUTE_SINGLE_TILE(false, false, true, li == total_kv_tiles - 1);
+            } else {
+              bool const apply_mask =
+                  kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start;
+              if (apply_mask) {
+                COMPUTE_SINGLE_TILE(false, true, true, li == total_kv_tiles - 1);
+              } else {
+                COMPUTE_SINGLE_TILE(false, false, true, li == total_kv_tiles - 1);
+              }
             }
           } else {
+            bool const apply_mask =
+                kv_step_idx < kv_left_mask_end || kv_step_idx >= kv_right_mask_start;
             if (apply_mask) {
               COMPUTE_SINGLE_TILE(false, true, false, li == total_kv_tiles - 1);
             } else {
@@ -520,9 +528,6 @@ struct Compute {
       mutex.named_bar_wait();
     }
 
-    // Fragment p for BMM2 input
-    Fragment_p frag_p[Mma_tile_o::MMAS_K];
-
     // Unpack the elements from bmm1 output to floats.
     softmax.unpack(ctile_p);
     // apply the scales of K before softmax
@@ -551,7 +556,10 @@ struct Compute {
       // Need to wait V, otherwise compute-sanitizer synccheck will fail.
       int ready2 = cbr_v.peek();
       if (!ready2) {
-        cbr_v.wait();
+        if (tidx == 0) {
+          cbr_v.wait();
+        }
+        named_barrier_wait(Kernel_traits::SKIP_SOFTMAX_BARRIER_ID + threadIdx.x / 128, 128);
       }
 
 #pragma unroll
@@ -567,6 +575,10 @@ struct Compute {
     // experiments show that here is the best place to load scales of V
     float scales_v[SAGE_BLOCKS_PER_STEP_V];
     LOAD_SCALES_V(scales_v)
+
+    // Fragment p for BMM2 input. Keep this out of the skipped path to reduce
+    // register pressure while voting over older tiles.
+    Fragment_p frag_p[Mma_tile_o::MMAS_K];
 
     // Update flash attention scales and pack it for BMM2
     softmax.pack<IS_FIRST_COL>(ctile_o, frag_p);
