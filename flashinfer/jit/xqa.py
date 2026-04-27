@@ -40,6 +40,7 @@ def gen_xqa_module(
     use_sliding_window: bool,
     output_dtype: torch.dtype,
     q_seq_len: int = 1,
+    skip_softmax: bool = False,
 ) -> JitSpec:
     if input_dtype == torch.float16:
         flag_input_dtype = ["-DINPUT_FP16=1", "-DDTYPE=__half"]
@@ -93,6 +94,11 @@ def gen_xqa_module(
         flag_spec_dec = ["-DSPEC_DEC=0"]
         use_spec_dec = False
 
+    if skip_softmax:
+        flag_skip_softmax = ["-DSKIP_SOFTMAX_ATTN=1"]
+    else:
+        flag_skip_softmax = ["-DSKIP_SOFTMAX_ATTN=0"]
+
     compilation_context = CompilationContext()
     nvcc_flags = compilation_context.get_nvcc_flags_list(
         supported_major_versions=[9, 10, 11, 12]
@@ -118,7 +124,7 @@ def gen_xqa_module(
         flag_sm90_mha = ["-DUSE_SM90_MHA=0"]
 
     return gen_jit_spec(
-        f"xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}",
+        f"xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}_skip_softmax_{skip_softmax}",
         sources,
         extra_cuda_cflags=xqa_nvcc_flags
         + sm_nvcc_flags
@@ -130,6 +136,7 @@ def gen_xqa_module(
         + flag_sliding_window
         + flag_low_prec_output
         + flag_spec_dec
+        + flag_skip_softmax
         + flag_mla_wrapper
         + flag_sm90_mha,
         extra_ldflags=["-lcuda"],  # Add CUDA Driver API library

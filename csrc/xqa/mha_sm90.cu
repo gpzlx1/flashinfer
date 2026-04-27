@@ -3053,8 +3053,14 @@ void launchHopperF8MHAFlashInfer(
 #if SPEC_DEC
     uint32_t qSeqLen, uint32_t const* qCuSeqLens, MaskType const* mask,
 #endif
+#if SKIP_SOFTMAX_ATTN
+    float skipSoftmaxThresholdScaleFactor,
+#endif
     uint32_t* semaphores, void* scratch, bool enable_pdl, uint64_t kv_stride_page,
     uint64_t kv_stride_token, uint64_t kv_stride_head, cudaStream_t stream) {
+#if SKIP_SOFTMAX_ATTN
+  unused(skipSoftmaxThresholdScaleFactor);
+#endif
   uint32_t const nbSubSeqPerSeq = [&]() -> uint32_t {
     float const factor = 0.25f;
     return mha::min<uint32_t>(

@@ -56,6 +56,11 @@
 #define CTA_ROW_MAX_BACKWARD_METHOD 1
 
 static_assert(inputElemSize >= cacheElemSize);
+#if SKIP_SOFTMAX_ATTN
+static_assert(!SPEC_DEC && BEAM_WIDTH == 1 && usePagedKVCache &&
+                  CTA_ROW_MAX_BACKWARD_METHOD == 1,
+              "SKIP_SOFTMAX_ATTN is only supported for non-spec decode with paged KV cache.");
+#endif
 
 constexpr uint32_t cacheElemsPerGrain = exactDiv(grainBytes, cacheElemSize);
 constexpr uint32_t inputElemsPerGrain = exactDiv(grainBytes, inputElemSize);
@@ -352,6 +357,9 @@ struct alignas(128) SharedMem {
   SMemWarpRowMax warpRowMax[ctaShapeInWarps.y]
                            [ctaShapeInWarps.x];  // the max used when computing this->x
   SMemWarpRowMax warpRowSum[ctaShapeInWarps.y][ctaShapeInWarps.x];  // the row sum of gemm0 output
+#if SKIP_SOFTMAX_ATTN
+  uint32_t skipSoftmaxVotes[ctaShapeInWarps.y][ctaShapeInWarps.x];  // guarded by xBarriers
+#endif
 
 #if CTA_ROW_MAX_BACKWARD_METHOD == 1 || CTA_ROW_MAX_BACKWARD_METHOD == 2 || \
     CTA_ROW_MAX_BACKWARD_METHOD == 3
@@ -516,10 +524,9 @@ __device__ inline void applyMaskFromInput(Warp const& warp, WarpAcc& acc, MaskTy
 }
 #endif
 
-__device__ inline QuadRegRowMax warpTileOnlineSoftmax(Warp const& warp,
-                                                      QuadRegRowMax const& rowMaxHint,
-                                                      WarpAcc& acc) {
-  QuadRegRowMax rowMax = rowMaxHint;
+__device__ inline QuadRegRowMax computeWarpTileRowMax(Warp const& warp, QuadRegRowMax rowMax,
+                                                      WarpAcc const& acc) {
+  unused(warp);
 // compute per-thread row max
 #pragma unroll
   for (uint32_t n = 0; n < acc.cols; n++) {
@@ -542,6 +549,29 @@ __device__ inline QuadRegRowMax warpTileOnlineSoftmax(Warp const& warp,
       rowMax[i] = fmaxf(rowMax[i], __shfl_xor_sync(~0U, rowMax[i], xorMask));
     }
   }
+  return rowMax;
+}
+
+#if SKIP_SOFTMAX_ATTN
+__device__ inline bool shouldSkipSoftmaxTile(QuadRegRowMax const& tileRowMax,
+                                             QuadRegRowMax const& globalRowMax,
+                                             float const logSkipSoftmaxThreshold) {
+  bool shouldSkip = true;
+  uint32_t const rowBeg = 4 * (laneId() / 4);
+#pragma unroll
+  for (uint32_t i = 0; i < QuadRegRowMax::size; i++) {
+    if (i < nbValidRows && rowBeg <= i && i < rowBeg + 4) {
+      shouldSkip &= tileRowMax[i] - globalRowMax[i] < logSkipSoftmaxThreshold;
+    }
+  }
+  return __all_sync(~0U, shouldSkip);
+}
+#endif
+
+__device__ inline QuadRegRowMax warpTileOnlineSoftmax(Warp const& warp,
+                                                      QuadRegRowMax const& rowMaxHint,
+                                                      WarpAcc& acc) {
+  QuadRegRowMax const rowMax = computeWarpTileRowMax(warp, rowMaxHint, acc);
 // update acc and rowMax
 #pragma unroll
   for (uint32_t m = 0; m < acc.rows; m++) {
@@ -1557,6 +1587,9 @@ CUBIN_EXPORT __global__
 #endif
         uint32_t const batchSize, float kvCacheScale,
         float const* kvScalePtr,  // Same scale for K and V cache. Used only for int8/fp8 KV cache.
+#if SKIP_SOFTMAX_ATTN
+        float const skipSoftmaxThresholdScaleFactor,
+#endif
         uint32_t kv_stride_page, uint32_t kv_stride_token, uint32_t kv_stride_head,
         uint32_t* __restrict__ semaphores = nullptr, void* __restrict__ scratch = nullptr) {
 
@@ -1731,6 +1764,13 @@ CUBIN_EXPORT __global__
 #endif
 
   uint32_t const cacheSeqLen = getCacheSeqLen<usePagedKVCache>(cacheList, idxReq);
+#if SKIP_SOFTMAX_ATTN
+  bool const disableSkipForShortSeq = (cacheSeqLen < skipSoftmaxThresholdScaleFactor);
+  float const skipSoftmaxThreshold =
+      disableSkipForShortSeq ? 0.0f : skipSoftmaxThresholdScaleFactor / cacheSeqLen;
+  float const logSkipSoftmaxThreshold =
+      disableSkipForShortSeq ? safeInitRowMax : logf(skipSoftmaxThreshold);
+#endif
 #if SLIDING_WINDOW
   bool const rtIsReallySliding = (cacheSeqLen > slidingWinSize);
   uint32_t const nbTotalSkipTokens = rtIsReallySliding ? cacheSeqLen - slidingWinSize : 0;
@@ -2043,6 +2083,25 @@ CUBIN_EXPORT __global__
       }
 #endif
 
+#if SKIP_SOFTMAX_ATTN
+      bool const maybeSkipSoftmaxAttn = !disableSkipForShortSeq && seqIter != seqIterInit;
+      bool shouldSkipSoftmaxAttn = false;
+      if (maybeSkipSoftmaxAttn) {
+        QuadRegRowMax initTileRowMax;
+        initTileRowMax.fill(safeInitRowMax);
+        QuadRegRowMax const tileRowMax = computeWarpTileRowMax(warp, initTileRowMax, acc);
+        shouldSkipSoftmaxAttn =
+            shouldSkipSoftmaxTile(tileRowMax, initRowMaxQuad, logSkipSoftmaxThreshold);
+      }
+      if (laneId() == 0) {
+        smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = shouldSkipSoftmaxAttn ? 1U : 0U;
+      }
+      if (shouldSkipSoftmaxAttn) {
+        unused(xBar.produced.arrive());
+        continue;
+      }
+#endif
+
       // find max and update acc into exp(acc-max).
       QuadRegRowMax const regRowMax = warpTileOnlineSoftmax(warp, initRowMaxQuad, acc);
 
@@ -2136,6 +2195,43 @@ CUBIN_EXPORT __global__
       return mha::tuple<uint32_t, uint32_t, uint32_t, uint32_t>(seqIterNext, xIterNext, vIterNext,
                                                                 idxBeamNext);
     };
+#if SKIP_SOFTMAX_ATTN
+    auto advanceVTilePageState = [&](uint32_t seqIter, uint32_t xIter, uint32_t vIter,
+                                     uint32_t idxBeam) mutable {
+      constexpr uint32_t xIterSeqStride = cacheVTileSeqStride * nbVItersPerXIter;
+      if constexpr (xIterSeqStride <= tokensPerPage) {
+        uint32_t const nbXItersPerPage = exactDiv(tokensPerPage, xIterSeqStride);
+        assert(nbXItersPerPage <= nbXItersPerCtaTile);
+        if (xIter % nbXItersPerPage == nbXItersPerPage - 1 && vIter == nbVItersPerXIter - 1 &&
+            (idxBeam == beamWidth - 1 || isConvergedTile(seqIter))) {
+          auto const step = 1;  // cacheVTileSeqLen * gemm1NbWarpGrps / tokensPerPage;
+          idxPageBeg += (idxPageBeg % nbPagesPerCtaTile == nbPagesPerCtaTile - 1
+                             ? nbPagesPerCtaTile * (nbSubSeqPerSeq - 1) + step
+                             : step);
+          assert(beamWidth == 1 ||
+                 cacheVTileSeqStride <= tokensPerPage &&
+                     "todo: need to substrate from idxPageBeg for beam switching");
+          loadPages(idxPageBeg);
+        }
+      } else {
+        assert(nbVItersPerXIter == 1);
+        if ((idxBeam == beamWidth - 1 || isConvergedTile(seqIter)) &&
+            vIter == nbVItersPerXIter - 1) {
+          auto const step = exactDiv(xIterSeqStride, tokensPerPage);
+          idxPageBeg += (idxPageBeg % nbPagesPerCtaTile + step >= nbPagesPerCtaTile
+                             ? nbPagesPerCtaTile * (nbSubSeqPerSeq - 1) + step
+                             : step);
+          loadPages(idxPageBeg);
+        }
+      }
+#if BEAM_WIDTH > 1
+      uint32_t seqIterNext, xIterNext, vIterNext, idxBeamNext;
+      mha::tie(seqIterNext, xIterNext, vIterNext, idxBeamNext) =
+          nextStep(seqIter, xIter, vIter, idxBeam);
+      loadCacheIndir(seqIterNext, xIterNext, vIterNext, idxBeamNext);
+#endif
+    };
+#endif
     auto loadVTilePart = [&](uint32_t seqIter, uint32_t xIter, uint32_t vIter,
                              uint32_t idxBeam) mutable {  // @fixme: merge three iteration
                                                           // parameters into idxVTileGlb.
@@ -2287,6 +2383,18 @@ CUBIN_EXPORT __global__
       ldgsts::waitGroup<nbVBuffers - 1>();
 #endif
     };
+#if SKIP_SOFTMAX_ATTN
+    auto syncJustLoadedVTile = [&](uint32_t idxVBar, ParityOrNone<grpLoadV> parity) {
+#if GRP_LOAD_V
+      SharedMem::Barrier& bar = *getSmemVBar(idxVBar);
+      bar.wait_parity(parity);
+#else
+      unused(idxVBar);
+      unused(parity);
+      ldgsts::waitGroup<0>();
+#endif
+    };
+#endif
     auto testVTileLoad = [&](uint32_t idxVBar, ParityOrNone<grpLoadV> parity) {
       return test_wait_parity<grpLoadV>(getSmemVBar(idxVBar), parity);
     };
@@ -2299,9 +2407,11 @@ CUBIN_EXPORT __global__
     wait_parity<grpLoadV>(pWarpGrpBar, getAndFlip<grpLoadV>(warpGrpBarParityNext));
 #endif
 
+#if !SKIP_SOFTMAX_ATTN
     loadVTilePart(seqIterInit, 0, 0, 0);
     commitVTileLoad(idxCurrSMemVBuf.next());
     idxCurrSMemVBuf++;
+#endif
     ParityOrNone<grpLoadV> vBarParity{};
     // @fixme: do prefetch for next iter tile if last part
 
@@ -2315,6 +2425,140 @@ CUBIN_EXPORT __global__
       unused(pWarpGrpBar->arrive());
     }
     bool xBarProducedParityNext = false;
+#if SKIP_SOFTMAX_ATTN
+    static_assert(CACHE_ELEM_ENUM == 0 && BEAM_WIDTH == 1 && !grpLoadV,
+                  "Batched skip-softmax scheduling is only enabled for bf16/fp16 decode.");
+    static_assert(nbVItersPerXIter == 1,
+                  "Batched skip-softmax scheduling assumes one V tile per X iteration.");
+    constexpr uint32_t skipSoftmaxBatchSize = mha::min(nbXItersPerCtaTile, nbVBuffers);
+    for (uint32_t seqIter = seqIterInit; seqIter < nbSeqIters; seqIter += seqStrideIters) {
+#pragma unroll
+      for (uint32_t xIterBase = 0; xIterBase < nbXItersPerCtaTile;
+           xIterBase += skipSoftmaxBatchSize) {
+        bool isValidTile[skipSoftmaxBatchSize];
+        bool shouldSkipSoftmaxAttn[skipSoftmaxBatchSize];
+        uint32_t loadedVBuf[skipSoftmaxBatchSize];
+
+#pragma unroll
+        for (uint32_t batchIdx = 0; batchIdx < skipSoftmaxBatchSize; batchIdx++) {
+          uint32_t const xIter = xIterBase + batchIdx;
+          isValidTile[batchIdx] = xIter < nbXItersPerCtaTile;
+          shouldSkipSoftmaxAttn[batchIdx] = true;
+          loadedVBuf[batchIdx] = 0;
+          if (xIter < nbXItersPerCtaTile) {
+            uint32_t const idxXTile =
+                xIter * nbXTilesPerXIter + warpGrpIdx / nbCacheVTilesPerXTile;
+            assert(idxXTile < ctaShapeInWarps.x);
+#if SHORT_SEQ_OPT
+            if (ctaTile.x * seqIter + warpTile.x * idxXTile >= cacheSeqLen) {
+              isValidTile[batchIdx] = false;
+            }
+#endif
+            if (isValidTile[batchIdx]) {
+              auto& xBar = smem.xBarriers[warpIdx.y][idxXTile];
+              xBar.produced.wait_parity(xBarProducedParityNext);
+              shouldSkipSoftmaxAttn[batchIdx] =
+                  static_cast<bool>(smem.skipSoftmaxVotes[warpIdx.y][idxXTile]);
+              if (shouldSkipSoftmaxAttn[batchIdx]) {
+                advanceVTilePageState(seqIter, xIter, 0, 0);
+              } else {
+                loadVTilePart(seqIter, xIter, 0, 0);
+                commitVTileLoad(idxCurrSMemVBuf.next());
+                idxCurrSMemVBuf++;
+                loadedVBuf[batchIdx] = idxCurrSMemVBuf;
+              }
+            }
+          }
+        }
+
+#pragma unroll
+        for (uint32_t batchIdx = 0; batchIdx < skipSoftmaxBatchSize; batchIdx++) {
+          if (isValidTile[batchIdx]) {
+            uint32_t const xIter = xIterBase + batchIdx;
+            uint32_t const idxXTile =
+                xIter * nbXTilesPerXIter + warpGrpIdx / nbCacheVTilesPerXTile;
+            uint32_t const idxVTileInsideXIter = warpGrpIdx;
+            uint32_t const idxVTile = idxVTileInsideXIter % nbCacheVTilesPerXTile;
+            assert(idxVTile < nbCacheVTilesPerXTile);
+            auto const& smemXTile = smem.x[warpIdx.y][idxXTile];
+            auto& xBar = smem.xBarriers[warpIdx.y][idxXTile];
+            ThrdRegRowMax xRowScales;
+            xRowScales.fill(1.0f);
+            UniformRescaleMask xRowNeedRescaleMask;
+            bool skipXRowRescale = true;
+
+            if (!shouldSkipSoftmaxAttn[batchIdx]) {
+              auto const& smemRowMax = smem.warpRowMax[warpIdx.y][idxXTile];
+              auto const& smemRowSum = smem.warpRowSum[warpIdx.y][idxXTile];
+              ThrdRegRowMax xTileRowMax;
+              ThrdRegRowMax xTileRowSum;
+              UniformRescaleMask needRescaleMask;
+#pragma unroll
+              for (uint32_t i = 0; i < ThrdRegRowMax::size; i++) {
+                xTileRowMax[i] = smemRowMax[warp_size * i + laneId()];
+                xTileRowSum[i] = smemRowSum[warp_size * i + laneId()];
+                assert(__ballot_sync(~0U, laneId() == 0) == 1U);
+                assert(__ballot_sync(~0U, laneId() == 0) == 1U);
+                needRescaleMask[i] = __ballot_sync(~0U, xTileRowMax[i] != globalRowMax[i]);
+              }
+              bool const skipAllRescale = !any(needRescaleMask);
+              if (skipAllRescale) {
+                skipXRowRescale = true;
+#if CTA_ROW_MAX_BACKWARD_METHOD == 3
+                if (idxXTile == warpIdx.x) {
+                  unused(smem.ctaRowMaxBwdBarriers[warpIdx.y][warpIdx.x].arrive());
+                }
+#endif
+              } else {
+                ThrdRegRowMax const globalRowMaxOld = globalRowMax;
+                UniformRescaleMask accRowNeedRescaleMask;
+#pragma unroll
+                for (uint32_t i = 0; i < ThrdRegRowMax::size; i++) {
+                  accRowNeedRescaleMask[i] =
+                      __ballot_sync(~0U, xTileRowMax[i] > globalRowMaxOld[i]);
+                  xRowNeedRescaleMask[i] = (needRescaleMask[i] & ~accRowNeedRescaleMask[i]);
+                  assert(xRowNeedRescaleMask[i] ==
+                         __ballot_sync(~0U, xTileRowMax[i] < globalRowMaxOld[i]));
+                  globalRowMax[i] = fmaxf(globalRowMaxOld[i], xTileRowMax[i]);
+                }
+                skipXRowRescale = !any(xRowNeedRescaleMask);
+
+#if CTA_ROW_MAX_BACKWARD_METHOD == 1 || CTA_ROW_MAX_BACKWARD_METHOD == 2 || \
+    CTA_ROW_MAX_BACKWARD_METHOD == 3
+                if (idxXTile == warpIdx.x) {
+                  smem.ctaRowMax[warpIdx.y][warpIdx.x].storeFromReg<false>(warp, globalRowMax);
+#if CTA_ROW_MAX_BACKWARD_METHOD == 3
+                  unused(smem.ctaRowMaxBwdBarriers[warpIdx.y][warpIdx.x].arrive());
+#endif
+                }
+#elif CTA_ROW_MAX_BACKWARD_METHOD == 4
+                smem.ctaRowMax[warpIdx.y].atomicMaxUpdate(warp, globalRowMax);
+#endif
+                if (!enableMicroFastPath || any(accRowNeedRescaleMask)) {
+                  ThrdRegRowMax const accRowScales = expf(globalRowMaxOld - globalRowMax);
+                  globalRowSum = globalRowSum * accRowScales;
+                  rescaleAcc(warp, acc, accRowNeedRescaleMask, accRowScales);
+                }
+                if (!enableMicroFastPath || !skipXRowRescale) {
+                  xRowScales = skipXRowRescale ? xRowScales : expf(xTileRowMax - globalRowMax);
+                  xTileRowSum = skipXRowRescale ? xTileRowSum : xTileRowSum * xRowScales;
+                }
+              }
+              globalRowSum = globalRowSum + xTileRowSum;
+
+              syncJustLoadedVTile(loadedVBuf[batchIdx], vBarParity);
+              auto const& smemVTile = getSmemVTile(loadedVBuf[batchIdx]);
+              smemXVPartGemm<CacheElem>(warp, acc, skipXRowRescale, xRowNeedRescaleMask,
+                                        xRowScales, smemXTile, idxVTile, smemVTile,
+                                        grpLoadV ? warpIdxInGrp : 0);
+            }
+            xBar.consumed.arrive();
+          }
+        }
+      }
+      flip(xBarProducedParityNext);
+    }
+#else
     for (uint32_t seqIter = seqIterInit; seqIter < nbSeqIters; seqIter += seqStrideIters) {
 #pragma unroll
       for (uint32_t xIter = 0; xIter < nbXItersPerCtaTile; xIter++) {
@@ -2330,19 +2574,22 @@ CUBIN_EXPORT __global__
         ThrdRegRowMax xRowScales;
         UniformRescaleMask xRowNeedRescaleMask;  // expect storage in UR
         bool skipXRowRescale;
+#if SKIP_SOFTMAX_ATTN
+        bool shouldSkipSoftmaxAttn = false;
+#endif
         for (uint32_t idxBeam = 0; idxBeam < (isConvergedTile(seqIter) ? 1U : beamWidth);
              idxBeam++) {
 #pragma unroll
           for (uint32_t vIter = 0; vIter < nbVItersPerXIter; vIter++) {
+            uint32_t const idxVTileInsideXIter = gemm1NbWarpGrps * vIter + warpGrpIdx;
+            uint32_t const idxVTile = idxVTileInsideXIter % nbCacheVTilesPerXTile;  // inside XTile.
+            assert(idxVTile < nbCacheVTilesPerXTile);
             bool const vTestConsumed =
                 test_wait_parity<grpLoadV>(pWarpGrpBar, warpGrpBarParityNext);
             constexpr bool syncVTileEarly =
                 (beamWidth > 1);  // alternative is to use double buffer for cacheIndir and pages
             bool vTestProduced = syncVTileEarly && testVTileLoad(idxCurrSMemVBuf, vBarParity);
             auto isLastVBuf = [&] { return (idxCurrSMemVBuf == idxCurrSMemVBuf.nbBuffers - 1); };
-            uint32_t const idxVTileInsideXIter = gemm1NbWarpGrps * vIter + warpGrpIdx;
-            uint32_t const idxVTile = idxVTileInsideXIter % nbCacheVTilesPerXTile;  // inside XTile.
-            assert(idxVTile < nbCacheVTilesPerXTile);
             uint32_t nNext, xIterNext, vIterNext, idxBeamNext;
             mha::tie(nNext, xIterNext, vIterNext, idxBeamNext) =
                 nextStep(seqIter, xIter, vIter, idxBeam);
@@ -2358,16 +2605,32 @@ CUBIN_EXPORT __global__
               wait_parity<grpLoadV>(pWarpGrpBar, warpGrpBarParityNext);
             }
             flip<grpLoadV>(warpGrpBarParityNext);
-            loadVTilePart(nNext, xIterNext, vIterNext, idxBeamNext);
-            commitVTileLoad(idxCurrSMemVBuf.next());
+#if !SKIP_SOFTMAX_ATTN
+            {
+              loadVTilePart(nNext, xIterNext, vIterNext, idxBeamNext);
+              commitVTileLoad(idxCurrSMemVBuf.next());
+            }
+#else
+            unused(nNext);
+            unused(xIterNext);
+            unused(vIterNext);
+            unused(idxBeamNext);
+#endif
             // @fixme: do L2 cache prefetch for next iter tile
 
+#if !SKIP_SOFTMAX_ATTN
             if constexpr (!syncVTileEarly) {
               vTestProduced = testVTileLoad(idxCurrSMemVBuf, vBarParity);
             }
+#endif
 
             if (idxBeam == 0 && vIter == 0) {
               xBar.produced.wait_parity(xBarProducedParityNext);
+#if SKIP_SOFTMAX_ATTN
+              shouldSkipSoftmaxAttn =
+                  static_cast<bool>(smem.skipSoftmaxVotes[warpIdx.y][idxXTile]);
+              if (!shouldSkipSoftmaxAttn) {
+#endif
               auto const& smemRowMax = smem.warpRowMax[warpIdx.y][idxXTile];
               auto const& smemRowSum = smem.warpRowSum[warpIdx.y][idxXTile];
               // update globalRowMax
@@ -2431,19 +2694,39 @@ CUBIN_EXPORT __global__
                 }
               }
               globalRowSum = globalRowSum + xTileRowSum;
+#if SKIP_SOFTMAX_ATTN
+              }
+#endif
             }
+#if SKIP_SOFTMAX_ATTN
+            if (shouldSkipSoftmaxAttn) {
+              advanceVTilePageState(seqIter, xIter, vIter, idxBeam);
+            } else {
+              loadVTilePart(seqIter, xIter, vIter, idxBeam);
+              commitVTileLoad(idxCurrSMemVBuf.next());
+              idxCurrSMemVBuf++;
+              syncJustLoadedVTile(idxCurrSMemVBuf, vBarParity);
+              if (idxCurrSMemVBuf == idxCurrSMemVBuf.nbBuffers - 1) {
+                flip<grpLoadV>(vBarParity);
+              }
+            }
+#else
             if constexpr (!syncVTileEarly) {
               syncVTileLoad(idxCurrSMemVBuf, vBarParity, vTestProduced);
               if (idxCurrSMemVBuf == idxCurrSMemVBuf.nbBuffers - 1) {
                 flip<grpLoadV>(vBarParity);
               }
             }
+#endif
             auto const& smemVTile = getSmemVTile(idxCurrSMemVBuf);
 #if ENABLE_4BIT_KV_CACHE
             auto const& smemVSfPart = getSmemVSfTile(idxCurrSMemVBuf);
 #endif
 
             // do computation from shared memory X and V tiles
+#if SKIP_SOFTMAX_ATTN
+            if (!shouldSkipSoftmaxAttn) {
+#endif
 #if BEAM_WIDTH == 1
             smemXVPartGemm<CacheElem>(warp, acc, skipXRowRescale, xRowNeedRescaleMask, xRowScales,
                                       smemXTile, idxVTile, smemVTile,
@@ -2462,10 +2745,15 @@ CUBIN_EXPORT __global__
             pickAccRowsForBeamSearch(warp, acc, tmpAcc, isConvergedTile(seqIter), idxBeam,
                                      [](float& d, float s) { d += s; });
 #endif
+#if SKIP_SOFTMAX_ATTN
+            }
+#endif
             if (grpLoadV) {
               unused(pWarpGrpBar->arrive());
             }
+#if !SKIP_SOFTMAX_ATTN
             idxCurrSMemVBuf++;
+#endif
           }
         }  // idxBeam
         xBar.consumed.arrive();
@@ -2473,6 +2761,7 @@ CUBIN_EXPORT __global__
       flip(xBarProducedParityNext);
     }  // seqIter
 
+#endif
     auto const fullRescaleMask = UniformRescaleMask::filled(~0U);
 
     constexpr bool needMergeGlobal = (gemm1NbWarpGrps > 1 && nbXTilesPerXIter > 1);
@@ -2772,6 +3061,9 @@ CUBIN_EXPORT __global__ __launch_bounds__(256, nbCtaPerSM) void kernel_mha(
 #endif
     uint32_t const batchSize, float kvCacheScale,
     float const* kvScalePtr,  // Same scale for K and V cache. Used only for int8/fp8 KV cache.
+#if SKIP_SOFTMAX_ATTN
+    float const skipSoftmaxThresholdScaleFactor,
+#endif
     uint32_t kv_stride_page, uint32_t kv_stride_token, uint32_t kv_stride_head,
     uint32_t* __restrict__ semaphores = nullptr, void* __restrict__ scratch = nullptr) {
 #if SPEC_DEC
@@ -2794,8 +3086,11 @@ CUBIN_EXPORT __global__ __launch_bounds__(256, nbCtaPerSM) void kernel_mha(
 #if BEAM_WIDTH > 1
                   beamSearchParams,
 #endif
-                  batchSize, kvCacheScale, kvScalePtr, kv_stride_page, kv_stride_token,
-                  kv_stride_head, semaphores, scratch);
+                  batchSize, kvCacheScale, kvScalePtr,
+#if SKIP_SOFTMAX_ATTN
+                  skipSoftmaxThresholdScaleFactor,
+#endif
+                  kv_stride_page, kv_stride_token, kv_stride_head, semaphores, scratch);
 }
 #else
 static constexpr auto kernel_mha = kernel_mha_impl;
@@ -2912,7 +3207,11 @@ void launchMHA(
 #if BEAM_WIDTH > 1
                      beamSearchParams,
 #endif
-                     batchSize, kvCacheScale, kvScalePtr, stride_page_in_heads,
+                     batchSize, kvCacheScale, kvScalePtr,
+#if SKIP_SOFTMAX_ATTN
+                     0.0f,
+#endif
+                     stride_page_in_heads,
                      stride_token_in_heads, stride_head_in_heads, semaphores, scratch);
   checkCuda(cudaPeekAtLastError());
 #endif  // USE_INPUT_KV
@@ -2943,6 +3242,9 @@ void launchMHAFlashInfer(uint32_t multiProcessorCount, uint32_t nbKHeads, uint32
                          float const* kvScalePtr,
 #if SPEC_DEC
                          uint32_t qSeqLen, uint32_t const* qCuSeqLens, MaskType const* mask,
+#endif
+#if SKIP_SOFTMAX_ATTN
+                         float skipSoftmaxThresholdScaleFactor,
 #endif
                          uint32_t* semaphores, void* scratch, bool enable_pdl,
                          uint64_t kv_stride_page, uint64_t kv_stride_token, uint64_t kv_stride_head,
@@ -2996,6 +3298,9 @@ void launchMHAFlashInfer(uint32_t multiProcessorCount, uint32_t nbKHeads, uint32
                      mask,
 #endif
                      attentionSinks, cacheList, batchSize, kvCacheScale, kvScalePtr,
+#if SKIP_SOFTMAX_ATTN
+                     skipSoftmaxThresholdScaleFactor,
+#endif
                      stride_page_in_heads, stride_token_in_heads, stride_head_in_heads, semaphores,
                      scratch);
   checkCuda(cudaPeekAtLastError());

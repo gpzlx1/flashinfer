@@ -57,8 +57,13 @@ void xqa_wrapper(bool run_sm90_fp8_mha, int64_t multiProcessorCount, int64_t nbK
                  Optional<TensorView> kSfCacheVLLM, Optional<TensorView> vSfCacheVLLM,
                  TensorView kvCachePageList, int64_t maxSeqLen, TensorView seqLen,
                  int64_t batchSize, double kvCacheScale, Optional<TensorView> kvScaleTensor,
-                 int64_t qSeqLen, Optional<TensorView> mask, TensorView semaphores,
+                 int64_t qSeqLen, Optional<TensorView> mask,
+                 double skipSoftmaxThresholdScaleFactor,
+                 TensorView semaphores,
                  TensorView scratch, bool enable_pdl) {
+#if !SKIP_SOFTMAX_ATTN
+  (void)skipSoftmaxThresholdScaleFactor;
+#endif
   auto stream = get_stream(output.device());
   float const* attentionSinksPtr =
       attentionSinks.has_value() ? reinterpret_cast<float const*>(attentionSinks.value().data_ptr())
@@ -105,6 +110,9 @@ void xqa_wrapper(bool run_sm90_fp8_mha, int64_t multiProcessorCount, int64_t nbK
            kvScalePtr,
 #if SPEC_DEC
            qSeqLen, nullptr, maskPtr,
+#endif
+#if SKIP_SOFTMAX_ATTN
+           (float)skipSoftmaxThresholdScaleFactor,
 #endif
            reinterpret_cast<uint32_t*>(semaphores.data_ptr()),
            reinterpret_cast<void*>(scratch.data_ptr()), enable_pdl, kv_stride_page, kv_stride_token,
