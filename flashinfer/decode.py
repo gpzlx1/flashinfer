@@ -2469,6 +2469,7 @@ def trtllm_batch_decode_with_kv_cache(
             q_len_per_req=q_len_per_req,
             o_scale=o_scale,
             mask=mask,
+            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
         )
     elif backend == "trtllm-gen":
         # Convert NHD layout to HND if necessary
@@ -2639,6 +2640,7 @@ def xqa_batch_decode_with_kv_cache(
     kv_cache_sf: Union[
         torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]
     ] = None,
+    skip_softmax_threshold_scale_factor: Optional[float] = None,
 ) -> torch.Tensor:
     """
     Parameters
@@ -2784,6 +2786,9 @@ def xqa_batch_decode_with_kv_cache(
         rcp_out_scale=1.0 / o_scale,
         q_seq_len=q_len_per_req,
         mask=mask,
+        skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor
+        if skip_softmax_threshold_scale_factor is not None
+        else 0.0,
     )
 
     return out

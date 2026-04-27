@@ -41,6 +41,7 @@ def get_xqa_module(
     use_sliding_window: bool,
     output_dtype: torch.dtype,
     q_seq_len: int,
+    skip_softmax: bool = False,
 ):
     module = gen_xqa_module(
         input_dtype,
@@ -51,6 +52,7 @@ def get_xqa_module(
         use_sliding_window,
         output_dtype,
         q_seq_len,
+        skip_softmax=skip_softmax,
     ).build_and_load()
 
     if q_seq_len > 1:
@@ -59,7 +61,7 @@ def get_xqa_module(
         use_spec_dec = False
 
     @register_custom_op(
-        f"flashinfer::xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}",
+        f"flashinfer::xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}_skip_softmax_{skip_softmax}",
         mutates_args=("output", "workspace_buffer"),
     )
     def xqa(
@@ -81,6 +83,7 @@ def get_xqa_module(
         seq_lens: torch.Tensor,
         batch_size: int,
         kv_scale: Union[float, torch.Tensor],
+        skip_softmax_threshold_scale_factor: float,
         semaphores: torch.Tensor,
         workspace_buffer: torch.Tensor,
         enable_pdl: bool,
@@ -110,13 +113,14 @@ def get_xqa_module(
             None if isinstance(kv_scale, float) else kv_scale,
             q_seq_len,
             mask,
+            skip_softmax_threshold_scale_factor,
             semaphores,
             workspace_buffer,
             enable_pdl,
         )
 
     @register_fake_op(
-        f"flashinfer::xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}"
+        f"flashinfer::xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}_skip_softmax_{skip_softmax}"
     )
     def _fake_xqa(
         run_sm90_fp8_mha: bool,
@@ -137,6 +141,7 @@ def get_xqa_module(
         seq_lens: torch.Tensor,
         batch_size: int,
         kv_scale: Union[float, torch.Tensor],
+        skip_softmax_threshold_scale_factor: float,
         semaphores: torch.Tensor,
         workspace_buffer: torch.Tensor,
         enable_pdl: bool,
@@ -175,6 +180,7 @@ def xqa(
     *,
     k_sf_cache: Optional[torch.Tensor] = None,
     v_sf_cache: Optional[torch.Tensor] = None,
+    skip_softmax_threshold_scale_factor: float = 0.0,
 ) -> None:
     r"""Apply attention with paged KV cache using XQA kernel.
     Parameters
@@ -298,10 +304,9 @@ def xqa(
             k_sf_cache = k_sf_cache.transpose(-3, -2)
         if v_sf_cache is not None:
             v_sf_cache = v_sf_cache.transpose(-3, -2)
-    if (
-        k_cache.dtype == torch.float8_e4m3fn
-        and get_compute_capability(torch.device(device="cuda"))[0] == 9
-    ):
+    sm_major = get_compute_capability(torch.device(device="cuda"))[0]
+    skip_softmax = skip_softmax_threshold_scale_factor > 0.0
+    if sm_major == 9 and k_cache.dtype == torch.float8_e4m3fn:
         run_sm90_fp8_mha = True
     else:
         run_sm90_fp8_mha = False
@@ -313,7 +318,7 @@ def xqa(
         assert k_sf_cache is not None, "K SF cache is required when NVFP4 KV is used"
         assert v_sf_cache is not None, "V SF cache is required when NVFP4 KV is used"
 
-    if get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12]:
+    if sm_major not in [9, 10, 12]:
         raise RuntimeError("XQA is only supported on SM90, SM100, SM120/SM121 GPUs")
 
     xqa_module = get_xqa_module(
@@ -325,6 +330,7 @@ def xqa(
         use_sliding_window,
         output.dtype,
         q_seq_len,
+        skip_softmax=skip_softmax,
     )
 
     if q_seq_len > 1:
@@ -351,6 +357,7 @@ def xqa(
         seq_lens,
         batch_size,
         kv_scale,
+        skip_softmax_threshold_scale_factor,
         semaphores,
         workspace_buffer,
         enable_pdl,
