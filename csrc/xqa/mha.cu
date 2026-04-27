@@ -2425,6 +2425,140 @@ CUBIN_EXPORT __global__
       unused(pWarpGrpBar->arrive());
     }
     bool xBarProducedParityNext = false;
+#if SKIP_SOFTMAX_ATTN
+    static_assert(CACHE_ELEM_ENUM == 0 && BEAM_WIDTH == 1 && !grpLoadV,
+                  "Batched skip-softmax scheduling is only enabled for bf16/fp16 decode.");
+    static_assert(nbVItersPerXIter == 1,
+                  "Batched skip-softmax scheduling assumes one V tile per X iteration.");
+    constexpr uint32_t skipSoftmaxBatchSize = mha::min(nbXItersPerCtaTile, nbVBuffers);
+    for (uint32_t seqIter = seqIterInit; seqIter < nbSeqIters; seqIter += seqStrideIters) {
+#pragma unroll
+      for (uint32_t xIterBase = 0; xIterBase < nbXItersPerCtaTile;
+           xIterBase += skipSoftmaxBatchSize) {
+        bool isValidTile[skipSoftmaxBatchSize];
+        bool shouldSkipSoftmaxAttn[skipSoftmaxBatchSize];
+        uint32_t loadedVBuf[skipSoftmaxBatchSize];
+
+#pragma unroll
+        for (uint32_t batchIdx = 0; batchIdx < skipSoftmaxBatchSize; batchIdx++) {
+          uint32_t const xIter = xIterBase + batchIdx;
+          isValidTile[batchIdx] = xIter < nbXItersPerCtaTile;
+          shouldSkipSoftmaxAttn[batchIdx] = true;
+          loadedVBuf[batchIdx] = 0;
+          if (xIter < nbXItersPerCtaTile) {
+            uint32_t const idxXTile =
+                xIter * nbXTilesPerXIter + warpGrpIdx / nbCacheVTilesPerXTile;
+            assert(idxXTile < ctaShapeInWarps.x);
+#if SHORT_SEQ_OPT
+            if (ctaTile.x * seqIter + warpTile.x * idxXTile >= cacheSeqLen) {
+              isValidTile[batchIdx] = false;
+            }
+#endif
+            if (isValidTile[batchIdx]) {
+              auto& xBar = smem.xBarriers[warpIdx.y][idxXTile];
+              xBar.produced.wait_parity(xBarProducedParityNext);
+              shouldSkipSoftmaxAttn[batchIdx] =
+                  static_cast<bool>(smem.skipSoftmaxVotes[warpIdx.y][idxXTile]);
+              if (shouldSkipSoftmaxAttn[batchIdx]) {
+                advanceVTilePageState(seqIter, xIter, 0, 0);
+              } else {
+                loadVTilePart(seqIter, xIter, 0, 0);
+                commitVTileLoad(idxCurrSMemVBuf.next());
+                idxCurrSMemVBuf++;
+                loadedVBuf[batchIdx] = idxCurrSMemVBuf;
+              }
+            }
+          }
+        }
+
+#pragma unroll
+        for (uint32_t batchIdx = 0; batchIdx < skipSoftmaxBatchSize; batchIdx++) {
+          if (isValidTile[batchIdx]) {
+            uint32_t const xIter = xIterBase + batchIdx;
+            uint32_t const idxXTile =
+                xIter * nbXTilesPerXIter + warpGrpIdx / nbCacheVTilesPerXTile;
+            uint32_t const idxVTileInsideXIter = warpGrpIdx;
+            uint32_t const idxVTile = idxVTileInsideXIter % nbCacheVTilesPerXTile;
+            assert(idxVTile < nbCacheVTilesPerXTile);
+            auto const& smemXTile = smem.x[warpIdx.y][idxXTile];
+            auto& xBar = smem.xBarriers[warpIdx.y][idxXTile];
+            ThrdRegRowMax xRowScales;
+            xRowScales.fill(1.0f);
+            UniformRescaleMask xRowNeedRescaleMask;
+            bool skipXRowRescale = true;
+
+            if (!shouldSkipSoftmaxAttn[batchIdx]) {
+              auto const& smemRowMax = smem.warpRowMax[warpIdx.y][idxXTile];
+              auto const& smemRowSum = smem.warpRowSum[warpIdx.y][idxXTile];
+              ThrdRegRowMax xTileRowMax;
+              ThrdRegRowMax xTileRowSum;
+              UniformRescaleMask needRescaleMask;
+#pragma unroll
+              for (uint32_t i = 0; i < ThrdRegRowMax::size; i++) {
+                xTileRowMax[i] = smemRowMax[warp_size * i + laneId()];
+                xTileRowSum[i] = smemRowSum[warp_size * i + laneId()];
+                assert(__ballot_sync(~0U, laneId() == 0) == 1U);
+                assert(__ballot_sync(~0U, laneId() == 0) == 1U);
+                needRescaleMask[i] = __ballot_sync(~0U, xTileRowMax[i] != globalRowMax[i]);
+              }
+              bool const skipAllRescale = !any(needRescaleMask);
+              if (skipAllRescale) {
+                skipXRowRescale = true;
+#if CTA_ROW_MAX_BACKWARD_METHOD == 3
+                if (idxXTile == warpIdx.x) {
+                  unused(smem.ctaRowMaxBwdBarriers[warpIdx.y][warpIdx.x].arrive());
+                }
+#endif
+              } else {
+                ThrdRegRowMax const globalRowMaxOld = globalRowMax;
+                UniformRescaleMask accRowNeedRescaleMask;
+#pragma unroll
+                for (uint32_t i = 0; i < ThrdRegRowMax::size; i++) {
+                  accRowNeedRescaleMask[i] =
+                      __ballot_sync(~0U, xTileRowMax[i] > globalRowMaxOld[i]);
+                  xRowNeedRescaleMask[i] = (needRescaleMask[i] & ~accRowNeedRescaleMask[i]);
+                  assert(xRowNeedRescaleMask[i] ==
+                         __ballot_sync(~0U, xTileRowMax[i] < globalRowMaxOld[i]));
+                  globalRowMax[i] = fmaxf(globalRowMaxOld[i], xTileRowMax[i]);
+                }
+                skipXRowRescale = !any(xRowNeedRescaleMask);
+
+#if CTA_ROW_MAX_BACKWARD_METHOD == 1 || CTA_ROW_MAX_BACKWARD_METHOD == 2 || \
+    CTA_ROW_MAX_BACKWARD_METHOD == 3
+                if (idxXTile == warpIdx.x) {
+                  smem.ctaRowMax[warpIdx.y][warpIdx.x].storeFromReg<false>(warp, globalRowMax);
+#if CTA_ROW_MAX_BACKWARD_METHOD == 3
+                  unused(smem.ctaRowMaxBwdBarriers[warpIdx.y][warpIdx.x].arrive());
+#endif
+                }
+#elif CTA_ROW_MAX_BACKWARD_METHOD == 4
+                smem.ctaRowMax[warpIdx.y].atomicMaxUpdate(warp, globalRowMax);
+#endif
+                if (!enableMicroFastPath || any(accRowNeedRescaleMask)) {
+                  ThrdRegRowMax const accRowScales = expf(globalRowMaxOld - globalRowMax);
+                  globalRowSum = globalRowSum * accRowScales;
+                  rescaleAcc(warp, acc, accRowNeedRescaleMask, accRowScales);
+                }
+                if (!enableMicroFastPath || !skipXRowRescale) {
+                  xRowScales = skipXRowRescale ? xRowScales : expf(xTileRowMax - globalRowMax);
+                  xTileRowSum = skipXRowRescale ? xTileRowSum : xTileRowSum * xRowScales;
+                }
+              }
+              globalRowSum = globalRowSum + xTileRowSum;
+
+              syncJustLoadedVTile(loadedVBuf[batchIdx], vBarParity);
+              auto const& smemVTile = getSmemVTile(loadedVBuf[batchIdx]);
+              smemXVPartGemm<CacheElem>(warp, acc, skipXRowRescale, xRowNeedRescaleMask,
+                                        xRowScales, smemXTile, idxVTile, smemVTile,
+                                        grpLoadV ? warpIdxInGrp : 0);
+            }
+            xBar.consumed.arrive();
+          }
+        }
+      }
+      flip(xBarProducedParityNext);
+    }
+#else
     for (uint32_t seqIter = seqIterInit; seqIter < nbSeqIters; seqIter += seqStrideIters) {
 #pragma unroll
       for (uint32_t xIter = 0; xIter < nbXItersPerCtaTile; xIter++) {
@@ -2627,6 +2761,7 @@ CUBIN_EXPORT __global__
       flip(xBarProducedParityNext);
     }  // seqIter
 
+#endif
     auto const fullRescaleMask = UniformRescaleMask::filled(~0U);
 
     constexpr bool needMergeGlobal = (gemm1NbWarpGrps > 1 && nbXTilesPerXIter > 1);
