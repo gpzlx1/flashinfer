@@ -210,6 +210,9 @@ def benchmark_once(
 
     for _ in range(warmup):
         run_kernel()
+    if warmup == 0:
+        # Produce a valid correctness snapshot even when measuring cold/no-warmup timing.
+        run_kernel()
     torch.cuda.synchronize()
 
     out_snapshot = out.clone()

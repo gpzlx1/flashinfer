@@ -30,6 +30,8 @@ xqa_nvcc_flags = [
     "-DUSE_CUSTOM_BARRIER=1",
 ]
 
+_SKIP_SOFTMAX_IMPL_VERSION = 13
+
 
 def gen_xqa_module(
     input_dtype: torch.dtype,
@@ -123,8 +125,12 @@ def gen_xqa_module(
     else:
         flag_sm90_mha = ["-DUSE_SM90_MHA=0"]
 
+    skip_softmax_uri_suffix = (
+        f"_skip_softmax_v{_SKIP_SOFTMAX_IMPL_VERSION}" if skip_softmax else ""
+    )
+
     return gen_jit_spec(
-        f"xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}_skip_softmax_{skip_softmax}",
+        f"xqa_input_{filename_safe_dtype_map[input_dtype]}_kv_cache_{filename_safe_dtype_map[kv_cache_dtype]}_output_{filename_safe_dtype_map[output_dtype]}_page_size_{page_size}_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}_use_sliding_window_{use_sliding_window}_use_spec_dec_{use_spec_dec}_spec_q_seq_len_{q_seq_len}_skip_softmax_{skip_softmax}{skip_softmax_uri_suffix}",
         sources,
         extra_cuda_cflags=xqa_nvcc_flags
         + sm_nvcc_flags

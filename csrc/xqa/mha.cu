@@ -569,7 +569,11 @@ __device__ inline bool shouldSkipSoftmaxTileMaxGate(QuadRegRowMax const& tileRow
       float const rowMax = fmaxf(tileRowMax[i], globalRowMax[i]);
       float const localSumEstimate = effectiveTokens * expf(tileRowMax[i] - rowMax);
       float const rescaledGlobalSum = globalRowSum[i] * expf(globalRowMax[i] - rowMax);
-      shouldSkip &= localSumEstimate < skipSoftmaxThreshold * rescaledGlobalSum;
+      if (rescaledGlobalSum > 0.0f) {
+        shouldSkip &= localSumEstimate < skipSoftmaxThreshold * rescaledGlobalSum;
+      } else {
+        shouldSkip &= tileRowMax[i] - globalRowMax[i] < logf(skipSoftmaxThreshold);
+      }
     }
   }
   return __all_sync(~0U, shouldSkip);
@@ -2152,6 +2156,7 @@ CUBIN_EXPORT __global__
         if (laneId() == 0) {
           smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = 1U;
         }
+        __syncwarp();
         unused(xBar.produced.arrive());
         continue;
       }
@@ -2172,12 +2177,14 @@ CUBIN_EXPORT __global__
         if (laneId() == 0) {
           smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = 1U;
         }
+        __syncwarp();
         unused(xBar.produced.arrive());
         continue;
       }
       if (laneId() == 0) {
         smem.skipSoftmaxVotes[warpIdx.y][warpIdx.x] = 0U;
       }
+      __syncwarp();
 #endif
 #if CTA_ROW_MAX_BACKWARD_METHOD != 1
       xBar.consumed.wait_parity(getAndFlip(xBarConsumedParityNext));
@@ -3329,6 +3336,13 @@ void launchMHAFlashInfer(uint32_t multiProcessorCount, uint32_t nbKHeads, uint32
   uint32_t const nbSubSeqPerSeq = [&]() -> uint32_t {
     if (!allowMultiBlockMode) {
       return 1;
+    }
+    auto const env = std::getenv("XQA_NB_SUB_SEQ");
+    if (env != nullptr) {
+      int32_t const val = std::stoi(env);
+      if (val > 0) {
+        return val;
+      }
     }
     return std::min<uint32_t>(std::max<uint32_t>(1U, multiProcessorCount / (batchSize * nbKHeads)),
                               divUp(maxSeqLen, ctaTile.x));
